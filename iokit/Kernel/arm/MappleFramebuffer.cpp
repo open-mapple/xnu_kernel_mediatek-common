@@ -217,12 +217,17 @@ get32(const uint8_t *p, uint32_t off)
 }
 
 static uint32_t mapple_fb_swaps_logged;
+static uint64_t mapple_fb_swap_count;
 
 /* Copy each enabled layer's surface into the panel memory (no scaling). */
 void
 AppleCLCD::swap(const uint8_t *rec)
 {
 	uint32_t mask = get32(rec, 0x104);
+
+	if ((++mapple_fb_swap_count % 100) == 0) {
+		IOLog("FB: %llu swaps\n", mapple_fb_swap_count);
+	}
 
 	if (!fConsolePaused) {
 		int quiet = 0;
