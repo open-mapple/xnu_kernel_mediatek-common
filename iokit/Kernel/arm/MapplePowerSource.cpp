@@ -15,6 +15,8 @@
 /* bsd/dev/mapple_spmi.c */
 extern "C" int mapple_spmi_init(void);
 extern "C" int mapple_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+/* iokit/Kernel/arm/BQ27Z561Battery.cpp: viva's real battery driver will run */
+extern "C" bool bq27z561_present(void);
 
 class MapplePowerSource : public IOPMPowerSource {
 	OSDeclareDefaultStructors(MapplePowerSource);
@@ -259,6 +261,10 @@ MapplePowerSource::timerFired(OSObject *owner, IOTimerEventSource *sender)
 bool
 MapplePowerSource::start(IOService *provider)
 {
+	if (bq27z561_present()) {
+		IOLog("BATTERY: BQ27Z561Battery present, static source not published\n");
+		return false;
+	}
 	if (!IOPMPowerSource::start(provider)) {
 		return false;
 	}
