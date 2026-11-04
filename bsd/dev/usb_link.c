@@ -232,6 +232,13 @@ extern void mapple_gpu_link(const char *args, char *out, size_t outLen);       /
 extern void mapple_disp_link(const char *args, char *out, size_t outLen);      /* iokit/Kernel/arm/MappleFramebuffer.cpp */
 extern int mapple_console_muted;                                             /* osfmk/console/serial_console.c */
 
+/* BQ27Z561Battery.cpp: a USB host has configured the link (the cable is a computer, not a charger). */
+int
+usblink_host_configured(void)
+{
+	return vl.configured ? 1 : 0;
+}
+
 static void
 vl_sleep_ms(unsigned ms)
 {
