@@ -227,6 +227,7 @@ extern int mtk_pwrap_read(uint32_t addr, uint32_t *value);               /* ioki
 extern int mapple_i2c_xfer(uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen); /* MTKIO.cpp */
 extern int mapple_i2c_xfer_bus(uint32_t bus, uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
 extern void bq27z561_link(const char *args, char *out, size_t outLen);   /* iokit/Kernel/arm/BQ27Z561Battery.cpp */
+extern void mt6631_wifi_link(const char *args, char *out, size_t outLen);      /* bsd/dev/mt6631_wifi.c */
 extern void mapple_gpu_link(const char *args, char *out, size_t outLen);       /* iokit/Kernel/arm/MappleGPU.cpp */
 extern void mapple_disp_link(const char *args, char *out, size_t outLen);      /* iokit/Kernel/arm/MappleFramebuffer.cpp */
 extern int mapple_console_muted;                                             /* osfmk/console/serial_console.c */
@@ -901,6 +902,7 @@ vl_mappled_out(uint8_t *out, uint32_t max)
  *   i2c8 BUS DEV REG N     read N (max 64) bytes from 8-bit register REG of device DEV on I2C bus BUS
  *   i2c8w BUS DEV REG B..  write bytes (max 7) to 8-bit register REG of device DEV on I2C bus BUS
  *   bat [poll|lpm on|off]  battery (BQ27Z561Battery.cpp): gauge, charger registers, Low Power Mode
+ *   wifi [status|detect]   CONNSYS (mt6631_wifi.c): power/rail state (read only); A-die detection (powers CONN up and down)
  *   gpu [ARGS]        Mali driver (MappleGPU.cpp): status, mfg, on, off, regs, freq, selftest [fault], probe, publish
  *   push SIZE MODE FNV PATH  receive a file (raw OUT data follows; written to PATH.linkpush, renamed when
  *                     its FNV-1a matches; missing directories are created)
@@ -1028,6 +1030,10 @@ vl_command(void)
 				vl_reply("\n");
 			}
 		}
+	} else if (IS("wifi")) {
+		static char wifi_reply[4000];
+		mt6631_wifi_link(rest, wifi_reply, sizeof(wifi_reply));
+		vl_reply("%s", wifi_reply);
 	} else if (IS("bat")) {
 		static char bat_reply[4000];
 		bq27z561_link(rest, bat_reply, sizeof(bat_reply));
@@ -1084,7 +1090,7 @@ vl_command(void)
 			delay(5000);
 		}
 	} else if (IS("help")) {
-		vl_reply("ping | stat | peek PA [WORDS] | poke PA VALUE | pmic ADDR [N] | i2c DEV REG N | i2cw DEV REG B.. | i2c8[w] BUS DEV REG N|B.. | bat [poll|lpm on|off] | gpu [status|mfg|on|off|regs|freq [MHz]|selftest [fault]|probe|publish] | disp [regs|scanout on|off] | push SIZE MODE FNV PATH | pull PATH | run ARGS.. | mappled ps|kill ID|tests | rewind [BYTES] | console [on|off] | panic [TEXT] | reboot\n");
+		vl_reply("ping | stat | peek PA [WORDS] | poke PA VALUE | pmic ADDR [N] | i2c DEV REG N | i2cw DEV REG B.. | i2c8[w] BUS DEV REG N|B.. | bat [poll|lpm on|off] | wifi [status|detect] | gpu [status|mfg|on|off|regs|freq [MHz]|selftest [fault]|probe|publish] | disp [regs|scanout on|off] | push SIZE MODE FNV PATH | pull PATH | run ARGS.. | mappled ps|kill ID|tests | rewind [BYTES] | console [on|off] | panic [TEXT] | reboot\n");
 	} else {
 		vl_reply("unknown command: %s (try help)\n", c);
 	}
