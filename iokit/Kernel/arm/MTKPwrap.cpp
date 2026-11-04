@@ -53,6 +53,8 @@
 
 OSDefineMetaClassAndStructors(MTKPwrap, IOService);
 
+extern "C" void mt6631_wifi_reserve(void);        /* MT6631WiFi.cpp: CONNSYS memory, before the scanout fragments it */
+
 static MTKPwrap *gMapplePwrap;
 
 bool
@@ -94,6 +96,7 @@ MTKPwrap::start(IOService *provider)
 	    (hw & 0xff00) == 0x6600 ? "MT6366" : (hw & 0xff00) == 0x5800 ? "MT6358" : "unknown",
 	    top, topint, con, mask, sta, raw, ret);
 
+	mt6631_wifi_reserve();
 	gMapplePwrap = this;
 	registerService();
 	MappleDTNub::publishChildren(this, provider);
