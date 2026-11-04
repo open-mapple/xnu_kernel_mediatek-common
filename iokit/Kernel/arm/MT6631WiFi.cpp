@@ -6,12 +6,15 @@
  * alloc-ranges keep it 32-bit), 16 MiB aligned like the DT asks (64 KiB, the remap granularity, as a fallback).
  * Cacheable; mt6631_wifi_emi_flush() pushes the CPU's writes out before the MCU reads them.
  * mt6631_wifi_dma_alloc(): the WFDMA rings and buffers (any contiguous range below 4 GiB; the WFDMA takes 36 bits).
+ * mt6631_wifi_reserve(): both taken at boot (MTKPwrap::start), before the contiguous scanout surfaces (mp_fb_scanout=1)
+ * fragment the memory below 4 GiB; boot-arg mp_wifi=0 skips it (then "wifi on" tries later, and may fail).
  */
 #include <pexpert/arm64/board_config.h>
 
 #if defined(MT6781)
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
 
 static IOBufferMemoryDescriptor *gMappleWiFiEMI;
 
@@ -54,6 +57,23 @@ mt6631_wifi_dma_alloc(uint32_t size, uint64_t *pa)
 	}
 	*pa = gMappleWiFiDMA->getPhysicalSegment(0, NULL, kIOMemoryMapperNone);
 	return gMappleWiFiDMA->getBytesNoCopy();
+}
+
+#define MT6631_WIFI_EMI_SIZE      0x500000        /* EMI_SIZE and DMA_SIZE in bsd/dev/mt6631_wifi.c */
+#define MT6631_WIFI_DMA_SIZE      0x48000
+
+extern "C" void
+mt6631_wifi_reserve(void)
+{
+	uint32_t enable = 1;
+	uint64_t emi = 0, dma = 0;
+	PE_parse_boot_argn_alias("mp_wifi", "vivawifi", &enable, sizeof(enable));
+	if (enable == 0) {
+		return;
+	}
+	void *e = mt6631_wifi_emi_alloc(MT6631_WIFI_EMI_SIZE, &emi);
+	void *d = mt6631_wifi_dma_alloc(MT6631_WIFI_DMA_SIZE, &dma);
+	IOLog("WIFI: reserved EMI %s 0x%llx, DMA %s 0x%llx\n", e ? "at" : "FAILED", emi, d ? "at" : "FAILED", dma);
 }
 
 /* Clean + invalidate a range of the DMA memory (before the device reads it, and before the CPU reads its writes). */
