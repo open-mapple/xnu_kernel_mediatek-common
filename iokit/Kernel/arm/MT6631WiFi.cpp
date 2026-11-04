@@ -76,6 +76,19 @@ mt6631_wifi_reserve(void)
 	IOLog("WIFI: reserved EMI %s 0x%llx, DMA %s 0x%llx\n", e ? "at" : "FAILED", emi, d ? "at" : "FAILED", dma);
 }
 
+/* The DMA memory mapped write-combined (normal uncached), for the ring descriptors (mt6631_wifi.c desc()). */
+static IOMemoryMap *gMappleWiFiDMAUncached;
+
+extern "C" void *
+mt6631_wifi_dma_uncached(void)
+{
+	if (gMappleWiFiDMAUncached == NULL && gMappleWiFiDMA != NULL) {
+		gMappleWiFiDMAUncached = gMappleWiFiDMA->createMappingInTask(kernel_task, 0,
+		    kIOMapAnywhere | kIOMapWriteCombineCache, 0, 0);
+	}
+	return gMappleWiFiDMAUncached ? (void *)gMappleWiFiDMAUncached->getVirtualAddress() : NULL;
+}
+
 /* Clean + invalidate a range of the DMA memory (before the device reads it, and before the CPU reads its writes). */
 extern "C" void
 mt6631_wifi_dma_flush(uint32_t offset, uint32_t len)
