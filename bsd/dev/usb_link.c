@@ -1500,6 +1500,8 @@ vl_mappled_node(void)
 	int major = cdevsw_add(-1, &mapplelink_cdevsw);
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "mapplelink") == NULL) {
 		printf("LINK: no /dev/mapplelink (major %d)\n", major);
+	} else if (devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0600, "vivalink") != NULL) {
+		printf("LINK: /dev/vivalink is now /dev/mapplelink (the old name goes at release 1)\n");
 	}
 	/* std persona functions (0182) */
 	for (unsigned i = 0; i < 2; i++) {
