@@ -247,8 +247,12 @@ sysctl_mapple_chargelimit(__unused struct sysctl_oid *oidp, __unused void *arg1,
 
 SYSCTL_PROC(_kern, OID_AUTO, mapple_lowpower, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_mapple_lowpower, "I", "Open Mapple: Low Power Mode (from powerd through mappled)");
+SYSCTL_PROC(_kern, OID_AUTO, viva_lowpower, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_mapple_lowpower, "I", "old name of kern.mapple_lowpower (goes at release 1)");
 SYSCTL_PROC(_kern, OID_AUTO, mapple_chargelimit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, sysctl_mapple_chargelimit, "I", "Open Mapple: stop charging at this battery percentage (100 = off)");
+SYSCTL_PROC(_kern, OID_AUTO, viva_chargelimit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_mapple_chargelimit, "I", "old name of kern.mapple_chargelimit (goes at release 1)");
 
 /* ---- the power source ---- */
 
