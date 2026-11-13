@@ -10,3 +10,4 @@ bsd/dev/mtk_audio.c			standard
 bsd/dev/mtk_torch.c			standard
 bsd/dev/mtk_scp.c			standard
 bsd/dev/mtk_cam.c			standard
+bsd/dev/mtk_ccci.c			standard

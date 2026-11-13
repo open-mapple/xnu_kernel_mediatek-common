@@ -264,6 +264,7 @@ extern void mtk_bt_link(const char *args, char *out, size_t outLen);           /
 extern void mtk_torch_link(const char *args, char *out, size_t outLen);        /* bsd/dev/mtk_torch.c */
 extern void mtk_cam_link(const char *args, char *out, size_t outLen);          /* bsd/dev/mtk_cam.c */
 extern void mapple_touch_link(char *out, size_t len);                           /* iokit/Kernel/arm/hid/ILI7807S.cpp */
+extern void mtk_ccci_link(const char *args, char *out, size_t outLen);         /* bsd/dev/mtk_ccci.c */
 extern void mapple_gpu_link(const char *args, char *out, size_t outLen);       /* iokit/Kernel/arm/MappleGPU.cpp */
 extern void mt6781_cpufreq_link(const char *args, char *out, size_t outLen);   /* osfmk/arm64/mt6781_cpufreq.c */
 extern void mapple_disp_link(const char *args, char *out, size_t outLen);      /* iokit/Kernel/arm/MappleFramebuffer.cpp */
@@ -1574,6 +1575,7 @@ vl_mappled_out(uint8_t *out, uint32_t max)
  *   torch [status|on|off]  the flash LED (mtk_torch.c, mp_torch_steps=1 for on): Android's 50 mA, 30 s at most
  *   touch                  the touch chip's counters since boot and its INT line now (ILI7807S.cpp; read only)
  *   bt [status|on|up]  Bluetooth (mtk_bt.c, after wifi wmt): state (read only), function on + HCI probe, bridge to bluetoothd
+ *   md [status|start|stop|at LINE]  modem 1 (mtk_ccci.c): state (read only), start as far as mp_md_steps allows, off, one AT line
  *   gpu [ARGS]        Mali driver (MappleGPU.cpp): status, mfg, on, off, regs, freq, selftest [fault], probe, publish
  *   cpu [ARGS]        CPU DVFS (mt6781_cpufreq.c): status, gov on|off, set|max ll|big|cci MHz, fast on|off, reset
  *   push SIZE MODE FNV PATH  receive a file (raw OUT data follows; written to PATH.linkpush, renamed when
@@ -1801,6 +1803,10 @@ vl_command(void)
 		static char bt_reply[256];
 		mtk_bt_link(rest, bt_reply, sizeof(bt_reply));
 		vl_reply("%s", bt_reply);
+	} else if (IS("md")) {
+		static char md_reply[4000];
+		mtk_ccci_link(rest, md_reply, sizeof(md_reply));
+		vl_reply("%s", md_reply);
 	} else if (IS("bat")) {
 		static char bat_reply[4000];
 		bq27z561_link(rest, bat_reply, sizeof(bat_reply));
@@ -1864,7 +1870,7 @@ vl_command(void)
 			delay(5000);
 		}
 	} else if (IS("help")) {
-		vl_reply("ping | stat | peek PA [WORDS] | poke PA VALUE | pmic ADDR [N] | i2c DEV REG N | i2cw DEV REG B.. | i2c8[w] BUS DEV REG N|B.. | bat [poll|lpm on|off] | wifi [status|detect|on|wmt|fw|cap|off] | bt [status|on|up] | torch [status|on|off] | cam [status|power|init|stream FNV|frame FNV FNV] | touch | cpu [status|gov on|off|set|max ll|big|cci MHz|fast on|off] | gpu [status|mfg|on|off|regs|freq [MHz]|selftest [fault]|probe|publish] | disp [regs|scanout on|off] | push SIZE MODE FNV PATH | pull PATH | run ARGS.. | mappled ps|kill ID|tests | procs | rewind [BYTES] | console [on|off] | panic [TEXT] | reboot\n");
+		vl_reply("ping | stat | peek PA [WORDS] | poke PA VALUE | pmic ADDR [N] | i2c DEV REG N | i2cw DEV REG B.. | i2c8[w] BUS DEV REG N|B.. | bat [poll|lpm on|off] | wifi [status|detect|on|wmt|fw|cap|off] | bt [status|on|up] | md [status|start|stop|at LINE] | torch [status|on|off] | cam [status|power|init|stream FNV|frame FNV FNV] | touch | cpu [status|gov on|off|set|max ll|big|cci MHz|fast on|off] | gpu [status|mfg|on|off|regs|freq [MHz]|selftest [fault]|probe|publish] | disp [regs|scanout on|off] | push SIZE MODE FNV PATH | pull PATH | run ARGS.. | mappled ps|kill ID|tests | procs | rewind [BYTES] | console [on|off] | panic [TEXT] | reboot\n");
 	} else {
 		vl_reply("unknown command: %s (try help)\n", c);
 	}
