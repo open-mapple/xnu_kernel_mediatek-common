@@ -17,6 +17,10 @@
  *    mode as realme's driver sets it (mtk_cam_jn1.h; streaming stays off) and its registers read back; then step
  *    1's off. Nothing is written to the sensor unless its ID reads 38 e1, and nothing more after the first write it
  *    doesn't answer or that comes past UP_MS.
+ * 3  only on the USB link's "cam stream FNV": steps 1 and 2, then the CSI-2 receiver powered (CAM and CSI domains,
+ *    SENINF's gate: osfmk/arm64/mt6781_cam.c) and set up from the table in CAM_RX_TABLE (mtk_cam_rx.h) if it hashes
+ *    to FNV; the JN1 streams for 200 ms while the receiver's counters are read; then stream off, the receiver's
+ *    enables put back, its power off, and step 1's off. Nothing is powered unless the table checks out.
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
 #include <stdbool.h>
@@ -28,8 +32,12 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
+#include <sys/fcntl.h>
+#include <sys/vnode.h>
+#include <sys/vnode_internal.h>
 #include "mtk_cam_ldo.h"
 #include "mtk_cam_jn1.h"
+#include "mtk_cam_rx.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern int mapple_i2c_xfer_bus(uint32_t bus, uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
@@ -38,6 +46,9 @@ extern void mt6781_gpio_pin(uint32_t pin, uint32_t *mode, bool *output, bool *hi
 extern size_t mt6781_cam_status(char *out, size_t len);                                 /* osfmk/arm64/mt6781_cam.c */
 extern size_t mt6781_cam_mclk_src(char *out, size_t len, bool *ok);
 extern size_t mt6781_cam_pin(int op, char *out, size_t len, bool *ok);
+extern size_t mt6781_cam_rx_power(bool on, char *out, size_t len, bool *ok);
+extern bool mt6781_cam_rx_allowed_pa(uint32_t pa);
+extern bool mt6781_cam_rx_rw(bool write, uint32_t pa, uint32_t *v);
 void mtk_cam_start(void);                                                               /* MTKPwrap::start */
 void mtk_cam_link(const char *args, char *out, size_t outLen);                          /* bsd/dev/usb_link.c */
 
@@ -45,6 +56,8 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 #define JN1_ADDR        0x2d
 #define JN1_CHIP_ID     0x38e1
 #define UP_MS           2000
+#define CAM_RX_TABLE    "/private/var/root/cam-seninf.txt"
+#define STREAM_SAMPLES  7       /* 200 ms of a 30 fps stream, 33 ms apart */
 #define JN1_BOOT_MS     10      /* on top of MCLK's 2 ms: Android reads the ID ~6 ms after MCLK, the Hot 20 ~13 ms */
 #define MT6781_CAM_RST_LOW      0       /* mt6781_cam.h */
 #define MT6781_CAM_RST_HIGH     1
@@ -213,9 +226,103 @@ jn1_late(void *c)
 	return ms_since(*(const uint64_t *)c) > UP_MS;
 }
 
-/* Steps 1 and 2 (init). Under cam_lock. */
+static bool
+rx_rw(__unused void *c, bool write, uint32_t pa, uint32_t *v)
+{
+	return mt6781_cam_rx_rw(write, pa, v);
+}
+
+/* The R line at pa, or -1. */
+static int
+rx_find(const struct cam_rx_tbl *tb, uint32_t pa)
+{
+	for (uint32_t i = tb->nw; i < tb->n; i++) {
+		if (tb->addr[i] == pa) {
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+/*
+ * Step 3, once step 2 has set the JN1 up: the receiver powered and written, the JN1 streaming for 200 ms, then all
+ * of it undone, whatever failed. The checks: the JN1's frame count (0x0005) moves; the receiver's size words read
+ * Android's 4080x3072; its packet counter moves; its CSI-2 status shows no bit Android's didn't.
+ */
+static void
+rx_stream(const struct cam_rx_tbl *tb, const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
+{
+	static uint32_t pre[CAM_RX_MAX], first[CAM_RX_MAX], last[CAM_RX_MAX];
+	static const uint32_t key[4] = { 0x1a004d30, 0x1a004508, 0x1a004adc, 0x1a004ac8 };    /* sizes, packets, status */
+	const struct cam_rx_io io = { NULL, rx_rw };
+	uint32_t done = 0, i, k;
+	uint8_t fc0 = 0xff, fc = 0xff;
+	size_t o = *op;
+	bool pwr = false, streamed = false, sent = false;
+	int at;
+
+	o += mt6781_cam_rx_power(true, out + (o < len ? o : len), o < len ? len - o : 0, &pwr);
+	if (pwr) {
+		done = cam_rx_write(tb, &io, pre, out, len, &o);
+	}
+	if (pwr && done == tb->nw && jio->late(jio->ctx)) {
+		say("cam: step 3: past %u ms since power-up began: no stream\n", UP_MS);
+	} else if (pwr && done == tb->nw) {
+		jio->wait_ms(jio->ctx, 5);
+		sent = jio->wr(jio->ctx, 0x0100, 0x01, 1);
+		jio->wait_ms(jio->ctx, 5);
+		say("cam: step 3: stream on: %s\n", sent ? "0x0100 <- 01" : "0x0100 <- 01 not answered");
+		streamed = true;
+		for (k = 0; sent && k < STREAM_SAMPLES; k++) {
+			if (k > 0) {
+				jio->wait_ms(jio->ctx, 33);
+			}
+			(void)jio->rd(jio->ctx, 0x0005, &fc, 1);
+			fc0 = k == 0 ? fc : fc0;
+			for (i = tb->nw; i < tb->n; i++) {
+				if (!mt6781_cam_rx_rw(false, tb->addr[i], &last[i])) {
+					last[i] = 0xdeadbeef;
+				}
+				first[i] = k == 0 ? last[i] : first[i];
+			}
+			say("cam: step 3: %3u ms: frame count %02x", k * 33, fc);
+			for (i = 0; i < 4; i++) {
+				at = rx_find(tb, key[i]);
+				say(" %08x", at >= 0 ? last[at] : 0);
+			}
+			say("\n");
+		}
+		for (i = tb->nw; sent && i < tb->n; i++) {
+			say("cam: step 3: r %08x %08x -> %08x (Android %08x)%s\n", tb->addr[i], first[i], last[i], tb->val[i],
+			    first[i] != last[i] ? " moves" : "");
+		}
+		if (sent) {
+			int sz0 = rx_find(tb, key[0]), sz1 = rx_find(tb, key[1]), pk = rx_find(tb, key[2]), st = rx_find(tb, key[3]);
+
+			say("cam: step 3: frame count %s, sizes %s, packets %s, CSI-2 status bits Android didn't have %#x\n",
+			    fc != fc0 && fc != 0xff ? "moves" : "STILL", sz0 >= 0 && sz1 >= 0 && last[sz0] == tb->val[sz0] &&
+			    last[sz1] == tb->val[sz1] ? "as Android" : "NOT AS ANDROID", pk >= 0 && first[pk] != last[pk] ?
+			    "counted" : "NOT COUNTED", st >= 0 ? last[st] & ~tb->val[st] : 0xffffffffu);
+		}
+	}
+	if (streamed) {
+		(void)jio->wr(jio->ctx, 0x0100, 0x00, 1);
+		jio->wait_ms(jio->ctx, 3);
+		for (k = 0, fc = 0; k < 34 && jio->rd(jio->ctx, 0x0005, &fc, 1) && fc != 0xff; k++) {
+			jio->wait_ms(jio->ctx, 1);
+		}
+		say("cam: step 3: stream off: frame count %02x after %u ms\n", fc, 3 + k);
+	}
+	if (pwr) {
+		cam_rx_put_back(tb, &io, pre, done, out, len, &o);
+		o += mt6781_cam_rx_power(false, out + (o < len ? o : len), o < len ? len - o : 0, &pwr);
+	}
+	*op = o;
+}
+
+/* Steps 1, 2 (init) and 3 (tb). Under cam_lock. */
 static size_t
-power(char *out, size_t len, bool init)
+power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb)
 {
 	const struct cam_seq *q;
 	uint8_t en0, en, now;
@@ -280,8 +387,8 @@ power(char *out, size_t len, bool init)
 		(void)jn1_id("step 1, 2 ms after MCLK", out, len, &o);
 		delay_for_interval(JN1_BOOT_MS, NSEC_PER_MSEC);
 		(void)jn1_id("step 1, 12 ms after MCLK", out, len, &o);
-		if (init) {
-			(void)cam_jn1_setup(&io, out, len, &o);
+		if ((init || tb != NULL) && cam_jn1_setup(&io, out, len, &o) && tb != NULL) {
+			rx_stream(tb, &io, out, len, &o);
 		}
 	}
 
@@ -307,23 +414,99 @@ power(char *out, size_t len, bool init)
 	return o;
 }
 
+/*
+ * "cam stream FNV": the table read and checked (form, FNV, every address the receiver's), then steps 1-3. The whole
+ * output goes to the kernel log, a line at a time; the link gets its end.
+ */
+static void
+stream_cmd(const char *arg, char *out, size_t outLen)
+{
+	static char text[CAM_RX_MAX * 20 + 1], full[12288];
+	static struct cam_rx_tbl tb;
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	const char *why = NULL, *line, *nl;
+	uint32_t want = 0, i;
+	int resid = 0, err;
+	size_t n = 0, o;
+
+	while (*arg == ' ') {
+		arg++;
+	}
+	for (; (*arg >= '0' && *arg <= '9') || (*arg >= 'a' && *arg <= 'f'); arg++, n++) {
+		want = want << 4 | (uint32_t)(*arg <= '9' ? *arg - '0' : *arg - 'a' + 10);
+	}
+	if (n != 8) {
+		snprintf(out, outLen, "cam: usage: cam stream FNV (the table's FNV-1a, 8 lower-case hex digits)\n");
+		return;
+	}
+	if ((err = vnode_open(CAM_RX_TABLE, FREAD, 0, 0, &vp, ctx)) == 0) {
+		err = vn_rdwr(UIO_READ, vp, (caddr_t)text, sizeof(text), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
+		    &resid, vfs_context_proc(ctx));
+		vnode_close(vp, FREAD, ctx);
+	}
+	n = sizeof(text) - (size_t)resid;
+	if (err != 0) {
+		snprintf(out, outLen, "cam: step 3: %s: error %d: nothing done\n", CAM_RX_TABLE, err);
+		return;
+	}
+	if (n == sizeof(text)) {
+		why = "longer than a table can be";
+	} else if (cam_rx_fnv(text, n) != want) {
+		snprintf(out, outLen, "cam: step 3: %s: FNV %08x, not %08x: nothing done\n", CAM_RX_TABLE, cam_rx_fnv(text, n),
+		    want);
+		return;
+	} else {
+		why = cam_rx_parse(text, n, &tb);
+	}
+	for (i = 0; why == NULL && i < tb.n; i++) {
+		if (!mt6781_cam_rx_allowed_pa(tb.addr[i])) {
+			why = "an address outside the receiver's";
+		}
+	}
+	if (why != NULL) {
+		snprintf(out, outLen, "cam: step 3: %s: %s: nothing done\n", CAM_RX_TABLE, why);
+		return;
+	}
+	o = (size_t)snprintf(full, sizeof(full), "cam: step 3: table %s: %u writes, %u reads, FNV %08x\n", CAM_RX_TABLE,
+	    tb.nw, tb.n - tb.nw, want);
+	o += power(full + o, sizeof(full) - o, true, &tb);
+	for (line = full; *line != 0; line = nl + 1) {
+		if ((nl = strchr(line, '\n')) == NULL) {
+			printf("%s\n", line);
+			break;
+		}
+		printf("%.*s\n", (int)(nl - line), line);
+	}
+	n = strlen(full);
+	line = full;
+	if (n + 100 > outLen) {
+		line = full + n - (outLen - 100);
+		line = (nl = strchr(line, '\n')) != NULL ? nl + 1 : line;
+	}
+	snprintf(out, outLen, "%s%s", line == full ? "" : "cam: (the whole output is in the kernel log; its end:)\n", line);
+}
+
 void
 mtk_cam_link(const char *args, char *out, size_t outLen)
 {
-	bool pwr, init;
+	bool pwr, init, stream;
 
 	while (*args == ' ') {
 		args++;
 	}
 	pwr = strncmp(args, "power", 5) == 0;
 	init = strncmp(args, "init", 4) == 0;
-	if (steps < (init ? 3u : pwr ? 2u : 1u)) {
-		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr || init ? "powered" : "read");
+	stream = strncmp(args, "stream", 6) == 0;
+	if (steps < (stream ? 4u : init ? 3u : pwr ? 2u : 1u)) {
+		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr || init || stream ? "powered" : "read");
 		return;
 	}
 	lck_mtx_lock(&cam_lock);
-	if (pwr || init) {
-		power(out, outLen, init);
+	if (stream) {
+		stream_cmd(args + 6, out, outLen);
+	} else if (pwr || init) {
+		power(out, outLen, init, NULL);
 	} else {
 		status(out, outLen);
 	}
@@ -360,9 +543,9 @@ mtk_cam_start(void)
 	if (record == 0) {
 		steps = 0;
 	}
-	if (steps > 3) {
-		printf("cam: mp_cam_steps=%u: only steps 0 to 2 are there, taken as 3\n", steps);
-		steps = 3;
+	if (steps > 4) {
+		printf("cam: mp_cam_steps=%u: only steps 0 to 3 are there, taken as 4\n", steps);
+		steps = 4;
 	}
 	printf("cam: mp_cam_steps=%u%s\n", steps, record == 0 ? " (safe boot)" : "");
 	if (steps >= 1 && kernel_thread_start(boot_status, NULL, &t) == KERN_SUCCESS) {
