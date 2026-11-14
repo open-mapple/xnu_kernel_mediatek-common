@@ -13,6 +13,10 @@
  *    the four outputs read back Android's codes, the JN1's rails read off and the MCLK source is at 24 MHz. Off
  *    always runs, whatever failed; power-up gives up after UP_MS, and every I2C transfer ends within 100 ms
  *    (MTKI2C), so all is off within 5 s of the first step.
+ * 2  only on the USB link's "cam init": step 1's power-up, then, 12 ms after MCLK, the JN1 set up for its preview
+ *    mode as realme's driver sets it (mtk_cam_jn1.h; streaming stays off) and its registers read back; then step
+ *    1's off. Nothing is written to the sensor unless its ID reads 38 e1, and nothing more after the first write it
+ *    doesn't answer or that comes past UP_MS.
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
 #include <stdbool.h>
@@ -25,6 +29,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
 #include "mtk_cam_ldo.h"
+#include "mtk_cam_jn1.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern int mapple_i2c_xfer_bus(uint32_t bus, uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
@@ -176,9 +181,41 @@ ms_since(uint64_t t0)
 	return ns / NSEC_PER_MSEC;
 }
 
-/* Step 1. Under cam_lock. */
+/* The JN1's register access for step 2 (mtk_cam_jn1.h): its 16-bit address big-endian, then the bytes. */
+static bool
+jn1_wr(__unused void *c, uint16_t reg, uint16_t val, uint32_t bytes)
+{
+	uint8_t w[4] = { (uint8_t)(reg >> 8), (uint8_t)reg, (uint8_t)(val >> 8), (uint8_t)val };
+
+	if (bytes == 1) {
+		w[2] = (uint8_t)val;
+	}
+	return mapple_i2c_xfer_bus(JN1_BUS, JN1_ADDR, w, 2 + bytes, NULL, 0) == 0;
+}
+
+static bool
+jn1_rd(__unused void *c, uint16_t reg, uint8_t *v, uint32_t bytes)
+{
+	const uint8_t a[2] = { (uint8_t)(reg >> 8), (uint8_t)reg };
+
+	return mapple_i2c_xfer_bus(JN1_BUS, JN1_ADDR, a, 2, v, bytes) == 0;
+}
+
+static void
+jn1_wait(__unused void *c, uint32_t ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static bool
+jn1_late(void *c)
+{
+	return ms_since(*(const uint64_t *)c) > UP_MS;
+}
+
+/* Steps 1 and 2 (init). Under cam_lock. */
 static size_t
-power(char *out, size_t len)
+power(char *out, size_t len, bool init)
 {
 	const struct cam_seq *q;
 	uint8_t en0, en, now;
@@ -187,6 +224,7 @@ power(char *out, size_t len)
 	uint32_t k;
 	bool ok = false;
 	int level = -1;
+	const struct cam_jn1_io io = { &t0, jn1_wr, jn1_rd, jn1_wait, jn1_late };
 
 	if (!ldo_rd(CAM_LDO_EN, &en0)) {
 		say("cam: step 1: the LDO chip (I2C%u 0x%02x) does not answer: nothing done\n", CAM_LDO_BUS, CAM_LDO_ADDR);
@@ -242,6 +280,9 @@ power(char *out, size_t len)
 		(void)jn1_id("step 1, 2 ms after MCLK", out, len, &o);
 		delay_for_interval(JN1_BOOT_MS, NSEC_PER_MSEC);
 		(void)jn1_id("step 1, 12 ms after MCLK", out, len, &o);
+		if (init) {
+			(void)cam_jn1_setup(&io, out, len, &o);
+		}
 	}
 
 	/* Off: every step undone in reverse, whether it ran or not; an enable bit is only ever cleared. */
@@ -269,19 +310,20 @@ power(char *out, size_t len)
 void
 mtk_cam_link(const char *args, char *out, size_t outLen)
 {
-	bool pwr;
+	bool pwr, init;
 
 	while (*args == ' ') {
 		args++;
 	}
 	pwr = strncmp(args, "power", 5) == 0;
-	if (steps < (pwr ? 2u : 1u)) {
-		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr ? "powered" : "read");
+	init = strncmp(args, "init", 4) == 0;
+	if (steps < (init ? 3u : pwr ? 2u : 1u)) {
+		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr || init ? "powered" : "read");
 		return;
 	}
 	lck_mtx_lock(&cam_lock);
-	if (pwr) {
-		power(out, outLen);
+	if (pwr || init) {
+		power(out, outLen, init);
 	} else {
 		status(out, outLen);
 	}
@@ -318,9 +360,9 @@ mtk_cam_start(void)
 	if (record == 0) {
 		steps = 0;
 	}
-	if (steps > 2) {
-		printf("cam: mp_cam_steps=%u: only steps 0 and 1 are there, taken as 2\n", steps);
-		steps = 2;
+	if (steps > 3) {
+		printf("cam: mp_cam_steps=%u: only steps 0 to 2 are there, taken as 3\n", steps);
+		steps = 3;
 	}
 	printf("cam: mp_cam_steps=%u%s\n", steps, record == 0 ? " (safe boot)" : "");
 	if (steps >= 1 && kernel_thread_start(boot_status, NULL, &t) == KERN_SUCCESS) {
