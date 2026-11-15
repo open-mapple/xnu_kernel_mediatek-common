@@ -308,7 +308,7 @@ frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
 static void
 frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 {
-	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, off_at = 0, size = 0, fbc0 = 0, fbc = 0, sof = 0, b;
+	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, off_at = 0, size = 0, fbc0 = 0, fbc = 0, sof = 0, b, mux = 0;
 	uint8_t fc0 = 0xff, fc = 0xff;
 	size_t o = *op;
 
@@ -339,10 +339,11 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 	(void)sv_rw(NULL, false, SV_TG_SIZE, &size);
 	(void)sv_rw(NULL, false, SV_FBC_CTL2, &fbc);
 	(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &sof);
+	(void)rx_rw(NULL, false, CAM_MUX0_SIZE + 5 * 0x10, &mux);
 	frame_taken = true;
 	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, TG off at %u ms; TG size %#x (%u x %u); "
-	    "FBC %08x -> %08x; DMA status %#x\n", moved, moved ? "" : " (NEVER)", off_at, size, size >> 16,
-	    size & 0xffff, fbc0, fbc, sof);
+	    "FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)", off_at, size,
+	    size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
 	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
 	for (b = 0; b < 32; b++) {
 		if (nint[b]) {

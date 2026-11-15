@@ -2,7 +2,7 @@
  * Step 4's capture (bsd/dev/mtk_cam.c, tools/mtk_cam_sv_test.c): camsv3 (MT6781's 0x1a092000) takes the JN1's image
  * from cam mux 5 and writes one RAW10 frame into a buffer of ours. camsv3's own settings come from a table pushed to
  * the phone (the values Android's camera HAL leaves there, and its TG values for this image); the DMA's address,
- * size and line length, FBC off and the mux source are set here and read back before the sensor streams. The buffer
+ * size and line length, FBC off and cam mux 5 are set here and read back before the sensor streams. The buffer
  * holds the worst case: 4080 pixels at 2 bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address,
  * then a guard. Nothing of the frame's content is logged.
  */
@@ -37,6 +37,16 @@
 #define SV_FBC_CTL1             0xa00u
 #define SV_FBC_CTL2             0xa04u
 #define CAM_MUX_CTRL1           0x1a004404u     /* cam muxes 4-7, a source a byte: byte 1 is cam mux 5's */
+/*
+ * Each cam mux also has an OPT word (the virtual channel and data type it passes) and two size-check words.
+ * MediaTek's cam mux switch (imgsensor mt6893 seninf_impl.c __do_swap, the same offsets) moves all three with the
+ * source; Android's values on MT6781 put the image on cam mux 0 (DT 0x2b) and the PDAF on cam mux 5 (DT 0x30).
+ */
+#define CAM_MUX0_OPT            0x1a004420u     /* a word a cam mux */
+#define CAM_MUX0_CHK0           0x1a004500u     /* 0x10 a cam mux */
+#define CAM_MUX0_CHK1           0x1a004504u
+#define CAM_MUX0_SIZE           0x1a004508u     /* the size it measured (read only) */
+#define CAM_MUX_WORDS           4
 
 struct cam_sv_io {
 	void *ctx;
@@ -47,10 +57,14 @@ struct cam_sv_io {
 
 /* What setup changed, for teardown to put back. */
 struct cam_sv_state {
-	uint32_t stage, mux, module_en, fbc;
+	uint32_t stage, mux[CAM_MUX_WORDS], module_en, fbc;     /* mux: cam mux 5's OPT, CHK0, CHK1, then CTRL1 */
 };
 
 enum { SV_NOTHING, SV_MUX, SV_RESET, SV_WRITTEN };
+
+static const uint32_t cam_mux5[CAM_MUX_WORDS] = {
+	CAM_MUX0_OPT + 5 * 4, CAM_MUX0_CHK0 + 5 * 0x10, CAM_MUX0_CHK1 + 5 * 0x10, CAM_MUX_CTRL1,
+};
 
 static inline bool
 cam_sv_ours(uint32_t off)
@@ -117,9 +131,10 @@ cam_sv_reset(const struct cam_sv_io *io)
 }
 
 /*
- * Before the sensor streams: cam mux 5 to SENINF1's mux, camsv3 reset, the table's lines (MODULE_EN last), then ours:
- * DMA base, second DMA address (the slot), line length, lines, stride, FBC off. True only if everything reads back
- * as written and the frame fits: then and only then may the sensor stream.
+ * Before the sensor streams: cam mux 5 takes cam mux 0's OPT and size-check words, then SENINF1's mux; camsv3 reset,
+ * the table's lines (MODULE_EN last), then ours: DMA base, second DMA address (the slot), line length, lines,
+ * stride, FBC off. True only if everything reads back as written and the frame fits: then and only then may the
+ * sensor stream.
  */
 static inline bool
 cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t buf_pa, struct cam_sv_state *st,
@@ -133,18 +148,30 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 		CAM_SV_SAY("cam: step 4: buffer at %#llx: not page-aligned below 4 GB\n", (unsigned long long)buf_pa);
 		return false;
 	}
-	if (!io->rx(io->ctx, false, CAM_MUX_CTRL1, &st->mux)) {
-		CAM_SV_SAY("cam: step 4: cam mux not readable\n");
-		return false;
-	}
-	v = st->mux & ~0xff00u;
-	if (!io->rx(io->ctx, true, CAM_MUX_CTRL1, &v) || v != (st->mux & ~0xff00u)) {
-		CAM_SV_SAY("cam: step 4: cam mux %08x -> %08x reads %08x\n", st->mux, st->mux & ~0xff00u, v);
+	{
+		static const uint32_t mux0[CAM_MUX_WORDS - 1] = { CAM_MUX0_OPT, CAM_MUX0_CHK0, CAM_MUX0_CHK1 };
+		uint32_t want[CAM_MUX_WORDS];
+		bool took;
+
+		for (i = 0; i < CAM_MUX_WORDS; i++) {
+			if (!io->rx(io->ctx, false, cam_mux5[i], &st->mux[i]) ||
+			    (i < CAM_MUX_WORDS - 1 && !io->rx(io->ctx, false, mux0[i], &want[i]))) {
+				CAM_SV_SAY("cam: step 4: cam mux not readable\n");
+				return false;
+			}
+		}
+		want[CAM_MUX_WORDS - 1] = st->mux[CAM_MUX_WORDS - 1] & ~0xff00u;
 		st->stage = SV_MUX;
-		return false;
+		for (i = 0; i < CAM_MUX_WORDS; i++) {
+			v = want[i];
+			took = io->rx(io->ctx, true, cam_mux5[i], &v);
+			CAM_SV_SAY("cam: step 4: cam mux 5 %08x %08x -> %08x reads %08x%s\n", cam_mux5[i], st->mux[i], want[i],
+			    v, took && v == want[i] ? "" : " NOT AS WRITTEN");
+			if (!took || v != want[i]) {
+				return false;
+			}
+		}
 	}
-	st->stage = SV_MUX;
-	CAM_SV_SAY("cam: step 4: cam mux 5 <- SENINF1's mux: %08x -> %08x\n", st->mux, v);
 	if (!io->sv(io->ctx, false, SV_MODULE_EN, &st->module_en) || !io->sv(io->ctx, false, SV_FBC_CTL1, &st->fbc) ||
 	    !cam_sv_reset(io)) {
 		CAM_SV_SAY("cam: step 4: camsv3 not readable or its reset didn't finish in 10 ms\n");
@@ -202,11 +229,11 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 	}
 }
 
-/* Back to how setup found it, as far as setup got: TG off, MODULE_EN and FBC back, camsv3 reset, the cam mux back. */
+/* Back to how setup found it, as far as setup got: TG off, MODULE_EN and FBC back, camsv3 reset, cam mux 5 back. */
 static inline void
 cam_sv_teardown(const struct cam_sv_io *io, const struct cam_sv_state *st, char *out, size_t len, size_t *op)
 {
-	uint32_t v;
+	uint32_t v, i;
 
 	if (st->stage >= SV_RESET) {
 		(void)cam_sv_wr(io, SV_TG_VF_CON, 0, &v);
@@ -214,10 +241,10 @@ cam_sv_teardown(const struct cam_sv_io *io, const struct cam_sv_state *st, char 
 		(void)cam_sv_wr(io, SV_FBC_CTL1, st->fbc, &v);
 		CAM_SV_SAY("cam: step 4: camsv3 reset after: %s\n", cam_sv_reset(io) ? "done" : "NOT DONE in 10 ms");
 	}
-	if (st->stage >= SV_MUX) {
-		v = st->mux;
-		(void)io->rx(io->ctx, true, CAM_MUX_CTRL1, &v);
-		CAM_SV_SAY("cam: step 4: cam mux back: %08x\n", v);
+	for (i = CAM_MUX_WORDS; st->stage >= SV_MUX && i-- > 0;) {
+		v = st->mux[i];
+		(void)io->rx(io->ctx, true, cam_mux5[i], &v);
+		CAM_SV_SAY("cam: step 4: cam mux 5 %08x back: %08x\n", cam_mux5[i], v);
 	}
 }
 

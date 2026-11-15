@@ -10,7 +10,7 @@
 #include "../bsd/dev/mtk_cam_sv.h"
 
 static struct {
-	uint32_t reg[0x400], mux;
+	uint32_t reg[0x400], seninf[0x400];
 	struct {
 		int write;
 		uint32_t off, v;
@@ -40,16 +40,39 @@ sv(void *c, bool write, uint32_t off, uint32_t *v)
 	return true;
 }
 
+#define SENINF(pa)      f.seninf[((pa) - 0x1a004000u) / 4]
+#define MUX             SENINF(CAM_MUX_CTRL1)
+
 static bool
 rx(void *c, bool write, uint32_t pa, uint32_t *v)
 {
 	(void)c;
-	assert(pa == CAM_MUX_CTRL1);
-	if (write && !f.mux_fail) {
-		f.mux = *v;
+	assert(pa >= 0x1a004400u && pa < 0x1a004600u && !(pa & 3));
+	if (write) {
+		assert(pa == CAM_MUX_CTRL1 || pa == 0x1a004434u || pa == 0x1a004550u || pa == 0x1a004554u);
+		f.ev[f.nev].write = 2, f.ev[f.nev].off = pa, f.ev[f.nev++].v = *v;
+		if (!(pa == CAM_MUX_CTRL1 && f.mux_fail)) {
+			SENINF(pa) = *v;
+		}
 	}
-	*v = f.mux;
+	*v = SENINF(pa);
 	return true;
+}
+
+/* cam mux 5 as Android leaves it (PDAF) and as setup must leave it (cam mux 0's words, SENINF1's mux) */
+static const uint32_t mux5_addr[] = { 0x1a004434u, 0x1a004550u, 0x1a004554u, CAM_MUX_CTRL1 };
+static const uint32_t mux5_android[] = { 0x00300103u, 0x2u, 0x0bf0027cu, 0x07060104u };
+static const uint32_t mux5_image[] = { 0x002b0003u, 0x3u, 0x0c000ff0u, 0x07060004u };
+
+static int
+mux5_is(const uint32_t *want)
+{
+	for (int i = 0; i < 4; i++) {
+		if (SENINF(mux5_addr[i]) != want[i]) {
+			return 0;
+		}
+	}
+	return 1;
 }
 
 static void
@@ -86,7 +109,12 @@ static void
 reset_fake(void)
 {
 	memset(&f, 0, sizeof(f));
-	f.mux = 0x07060104;
+	for (int i = 0; i < 4; i++) {
+		SENINF(mux5_addr[i]) = mux5_android[i];
+	}
+	SENINF(0x1a004420u) = 0x002b0003u;
+	SENINF(0x1a004500u) = 0x3u;
+	SENINF(0x1a004504u) = 0x0c000ff0u;
 	f.reg[SV_MODULE_EN / 4] = 0x40000000;
 	f.reg[SV_FBC_CTL1 / 4] = 0x8c00;
 }
@@ -123,7 +151,17 @@ main(int argc, char **argv)
 	reset_fake();
 	o = 0;
 	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && strstr(out, "as set: the sensor may stream"));
-	assert(f.mux == 0x07060004 && st.mux == 0x07060104 && st.module_en == 0x40000000 && st.fbc == 0x8c00);
+	assert(mux5_is(mux5_image) && st.mux[3] == 0x07060104 && st.module_en == 0x40000000 && st.fbc == 0x8c00);
+	assert(SENINF(0x1a004420u) == 0x002b0003u && SENINF(0x1a004500u) == 0x3u && SENINF(0x1a004504u) == 0x0c000ff0u);
+	{
+		uint32_t w[4];      /* MediaTek's order: OPT, CHK0, CHK1, then the source; all before the reset */
+
+		for (i = 0; i < 4; i++) {
+			w[i] = at(mux5_addr[i], 2, 0);
+			assert(i == 0 || w[i - 1] < w[i]);
+		}
+		assert(w[3] < at(SV_SW_CTL, 1, 0));
+	}
 	{
 		uint32_t r = at(SV_SW_CTL, 1, 0), t1 = at(0x018, 1, 0), t2 = at(0x130, 1, 0), base = at(SV_IMGO_BASE, 1, 0);
 		uint32_t me = at(SV_MODULE_EN, 1, 0);
@@ -144,7 +182,8 @@ main(int argc, char **argv)
 	o = 0;
 	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
 	assert(f.reg[SV_TG_VF_CON / 4] == 0 && f.reg[SV_MODULE_EN / 4] == 0x40000000 && f.reg[SV_FBC_CTL1 / 4] == 0x8c00);
-	assert(f.mux == 0x07060104 && f.ev[0].off == SV_TG_VF_CON && strstr(out, "reset after: done"));
+	assert(mux5_is(mux5_android) && f.ev[0].off == SV_TG_VF_CON && strstr(out, "reset after: done"));
+	assert(at(CAM_MUX_CTRL1, 2, 0) < at(0x1a004434u, 2, 0));    /* the source back first */
 
 	/* a DMA base that doesn't read back: no stream; teardown puts it all back */
 	reset_fake();
@@ -156,7 +195,7 @@ main(int argc, char **argv)
 	assert(!cam_sv_setup(&tb, &io, pa + 0x1000, &st, out, sizeof(out), &o) && strstr(out, "NOT AS SET: no stream"));
 	assert(st.stage == SV_WRITTEN);
 	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
-	assert(f.mux == 0x07060104 && f.reg[SV_FBC_CTL1 / 4] == 0x8c00);
+	assert(mux5_is(mux5_android) && f.reg[SV_FBC_CTL1 / 4] == 0x8c00);
 
 	/* enabling camsv3 changes the base, the line size or the stride after they read back: still no stream */
 	{
@@ -179,11 +218,14 @@ main(int argc, char **argv)
 	o = 0;
 	assert(!cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && st.stage == SV_MUX && strstr(out, "reset"));
 	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
-	assert(f.mux == 0x07060104);
+	assert(mux5_is(mux5_android));
 	reset_fake();
 	f.mux_fail = 1;
 	o = 0;
-	assert(!cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && st.stage == SV_MUX);
+	assert(!cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && st.stage == SV_MUX && strstr(out, "NOT AS WRITTEN"));
+	assert(f.nev == 4 && f.ev[3].write == 2);     /* stopped before camsv3 */
+	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
+	assert(mux5_is(mux5_android));
 
 	/* the frame's shape: a RAW10 frame */
 	memset(buf, CAM_BUF_FILL, CAM_BUF_SIZE);
