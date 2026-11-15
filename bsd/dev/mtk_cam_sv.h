@@ -1,0 +1,259 @@
+/*
+ * Step 4's capture (bsd/dev/mtk_cam.c, tools/mtk_cam_sv_test.c): camsv3 (MT6781's 0x1a092000) takes the JN1's image
+ * from cam mux 5 and writes one RAW10 frame into a buffer of ours. camsv3's own settings come from a table pushed to
+ * the phone (the values Android's camera HAL leaves there, and its TG values for this image); the DMA's address,
+ * size and line length, FBC off and the mux source are set here and read back before the sensor streams. The buffer
+ * holds the worst case: 4080 pixels at 2 bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address,
+ * then a guard. Nothing of the frame's content is logged.
+ */
+#ifndef MTK_CAM_SV_H
+#define MTK_CAM_SV_H
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "mtk_cam_rx.h"
+
+#define CAM_SV_LINE             5100u           /* 4080 pixels of RAW10 */
+#define CAM_SV_STRIDE           5104u
+#define CAM_SV_LINES            3072u
+#define CAM_SV_FRAME            (CAM_SV_STRIDE * CAM_SV_LINES)
+#define CAM_BUF_FRAME_AREA      (24u << 20)     /* >= 8160 x 3072, the longest line the TG can pass at 2 bytes a pixel */
+#define CAM_BUF_SLOT            CAM_BUF_FRAME_AREA
+#define CAM_BUF_SLOT_LEN        4096u
+#define CAM_BUF_SIZE            (26u << 20)
+#define CAM_BUF_FILL            0xa5
+
+#define SV_MODULE_EN            0x010u
+#define SV_INT_STATUS           0x01cu
+#define SV_SW_CTL               0x020u
+#define SV_TG_VF_CON            0x134u
+#define SV_TG_SIZE              0x168u
+#define SV_DMA_SOF_RSTSTAT      0x400u
+#define SV_IMGO_BASE            0x420u
+#define SV_IMGO_XSIZE           0x430u
+#define SV_IMGO_YSIZE           0x434u
+#define SV_IMGO_STRIDE          0x438u
+#define SV_DMA2_BASE            0x804u          /* moves with the image's address in every snapshot of Android's */
+#define SV_FBC_CTL1             0xa00u
+#define SV_FBC_CTL2             0xa04u
+#define CAM_MUX_CTRL1           0x1a004404u     /* cam muxes 4-7, a source a byte: byte 1 is cam mux 5's */
+
+struct cam_sv_io {
+	void *ctx;
+	bool (*sv)(void *ctx, bool write, uint32_t off, uint32_t *v);           /* camsv3 */
+	bool (*rx)(void *ctx, bool write, uint32_t pa, uint32_t *v);            /* the receiver (the cam mux) */
+	void (*wait_ms)(void *ctx, uint32_t ms);
+};
+
+/* What setup changed, for teardown to put back. */
+struct cam_sv_state {
+	uint32_t stage, mux, module_en, fbc;
+};
+
+enum { SV_NOTHING, SV_MUX, SV_RESET, SV_WRITTEN };
+
+static inline bool
+cam_sv_ours(uint32_t off)
+{
+	return off == SV_IMGO_BASE || off == SV_IMGO_XSIZE || off == SV_IMGO_YSIZE || off == SV_DMA2_BASE ||
+	       off == SV_FBC_CTL1 || off == SV_TG_VF_CON || off == SV_SW_CTL;
+}
+
+/* NULL when t is camsv3's table: W lines only, offsets inside camsv3, MODULE_EN and the stride's line among them, none of ours. */
+static inline const char *
+cam_sv_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
+{
+	const char *why = cam_tbl_parse(t, len, tb);
+	bool module_en = false, stride = false;
+
+	if (why == NULL && tb->nw != tb->n) {
+		why = "an R line";
+	}
+	for (uint32_t i = 0; why == NULL && i < tb->n; i++) {
+		if ((tb->addr[i] & 3) || tb->addr[i] >= 0x1000) {
+			why = "an offset outside camsv3";
+		} else if (cam_sv_ours(tb->addr[i])) {
+			why = "a register this code sets itself";
+		}
+		module_en |= tb->addr[i] == SV_MODULE_EN;
+		stride |= tb->addr[i] == SV_IMGO_STRIDE;
+	}
+	if (why == NULL && (!module_en || !stride)) {
+		why = "no MODULE_EN or stride line";
+	}
+	return why;
+}
+
+#define CAM_SV_SAY(...) do { if (*op < len) *op += (size_t)snprintf(out + *op, len - *op, __VA_ARGS__); } while (0)
+
+static inline bool
+cam_sv_wr(const struct cam_sv_io *io, uint32_t off, uint32_t v, uint32_t *back)
+{
+	*back = v;
+	return io->sv(io->ctx, true, off, back);
+}
+
+/* camera_isp.c's CAMSV reset: IMGO_RST_TRIG, its status (bits 1:0 = 3) within 10 ms, SW_RST, then 0. */
+static inline bool
+cam_sv_reset(const struct cam_sv_io *io)
+{
+	uint32_t v = 0;
+
+	if (!cam_sv_wr(io, SV_SW_CTL, 0x1, &v)) {
+		return false;
+	}
+	for (int k = 0; k <= 10 && (v & 0x3) != 0x3; k++) {
+		if (k > 0) {
+			io->wait_ms(io->ctx, 1);
+		}
+		if (!io->sv(io->ctx, false, SV_SW_CTL, &v)) {
+			return false;
+		}
+	}
+	if ((v & 0x3) != 0x3) {
+		return false;
+	}
+	return cam_sv_wr(io, SV_SW_CTL, 0x4, &v) && cam_sv_wr(io, SV_SW_CTL, 0x0, &v);
+}
+
+/*
+ * Before the sensor streams: cam mux 5 to SENINF1's mux, camsv3 reset, the table's lines (MODULE_EN last), then ours:
+ * DMA base, second DMA address (the slot), line length, lines, stride, FBC off. True only if everything reads back
+ * as written and the frame fits: then and only then may the sensor stream.
+ */
+static inline bool
+cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t buf_pa, struct cam_sv_state *st,
+    char *out, size_t len, size_t *op)
+{
+	uint32_t v, back, module_en = 0, stride = 0, i, bad = 0;
+	uint64_t slot = buf_pa + CAM_BUF_SLOT;
+
+	st->stage = SV_NOTHING;
+	if ((buf_pa & 0xfff) || buf_pa + CAM_BUF_SIZE > (1ull << 32)) {
+		CAM_SV_SAY("cam: step 4: buffer at %#llx: not page-aligned below 4 GB\n", (unsigned long long)buf_pa);
+		return false;
+	}
+	if (!io->rx(io->ctx, false, CAM_MUX_CTRL1, &st->mux)) {
+		CAM_SV_SAY("cam: step 4: cam mux not readable\n");
+		return false;
+	}
+	v = st->mux & ~0xff00u;
+	if (!io->rx(io->ctx, true, CAM_MUX_CTRL1, &v) || v != (st->mux & ~0xff00u)) {
+		CAM_SV_SAY("cam: step 4: cam mux %08x -> %08x reads %08x\n", st->mux, st->mux & ~0xff00u, v);
+		st->stage = SV_MUX;
+		return false;
+	}
+	st->stage = SV_MUX;
+	CAM_SV_SAY("cam: step 4: cam mux 5 <- SENINF1's mux: %08x -> %08x\n", st->mux, v);
+	if (!io->sv(io->ctx, false, SV_MODULE_EN, &st->module_en) || !io->sv(io->ctx, false, SV_FBC_CTL1, &st->fbc) ||
+	    !cam_sv_reset(io)) {
+		CAM_SV_SAY("cam: step 4: camsv3 not readable or its reset didn't finish in 10 ms\n");
+		return false;
+	}
+	st->stage = SV_RESET;
+	for (i = 0; i < tb->nw; i++) {
+		if (tb->addr[i] == SV_MODULE_EN) {
+			module_en = tb->val[i];
+			continue;
+		}
+		stride = tb->addr[i] == SV_IMGO_STRIDE ? tb->val[i] : stride;
+		if (!io->sv(io->ctx, false, tb->addr[i], &v) || !cam_sv_wr(io, tb->addr[i], tb->val[i], &back)) {
+			return false;
+		}
+		st->stage = SV_WRITTEN;
+		bad += back != tb->val[i];
+		CAM_SV_SAY("cam: step 4: sv +%03x %08x -> %08x reads %08x%s\n", tb->addr[i], v, tb->val[i], back,
+		    back == tb->val[i] ? "" : " NOT AS WRITTEN");
+	}
+	{
+		const struct {
+			uint32_t off, val;
+		} ours[] = {
+			{ SV_IMGO_BASE, (uint32_t)buf_pa }, { SV_DMA2_BASE, (uint32_t)slot },
+			{ SV_IMGO_XSIZE, CAM_SV_LINE - 1 }, { SV_IMGO_YSIZE, CAM_SV_LINES - 1 },
+			{ SV_IMGO_STRIDE, (stride & 0xffff0000u) | CAM_SV_STRIDE }, { SV_FBC_CTL1, 0 },
+			{ SV_MODULE_EN, module_en },
+		};
+
+		for (i = 0; i < CAM_RX_N(ours); i++) {
+			if (!cam_sv_wr(io, ours[i].off, ours[i].val, &back)) {
+				return false;
+			}
+			bad += back != ours[i].val;
+			CAM_SV_SAY("cam: step 4: sv +%03x <- %08x reads %08x%s\n", ours[i].off, ours[i].val, back,
+			    back == ours[i].val ? "" : " NOT AS WRITTEN");
+		}
+	}
+	/* the readbacks the stream waits on: where and how much the DMA may write */
+	{
+		uint32_t base = 0, dma2 = 0, x = 0, y = 0, s = 0;
+		bool ok = io->sv(io->ctx, false, SV_IMGO_BASE, &base) && io->sv(io->ctx, false, SV_DMA2_BASE, &dma2) &&
+		    io->sv(io->ctx, false, SV_IMGO_XSIZE, &x) && io->sv(io->ctx, false, SV_IMGO_YSIZE, &y) &&
+		    io->sv(io->ctx, false, SV_IMGO_STRIDE, &s);
+
+		ok = ok && base == (uint32_t)buf_pa && dma2 == (uint32_t)slot && x + 1 == CAM_SV_LINE &&
+		    y + 1 == CAM_SV_LINES && (s & 0xffff) == CAM_SV_STRIDE && bad == 0;
+		ok = ok && (uint64_t)(y + 1) * (s & 0xffff) <= CAM_BUF_FRAME_AREA && (s & 0xffff) >= x + 1;
+		CAM_SV_SAY("cam: step 4: DMA base %#x (buffer %#llx), line %u bytes, stride %u, %u lines = %u bytes in a "
+		    "%u-byte frame area; second address %#x (slot %#llx, %u bytes): %s\n", base, (unsigned long long)buf_pa,
+		    x + 1, s & 0xffff, y + 1, (y + 1) * (s & 0xffff), CAM_BUF_FRAME_AREA, dma2, (unsigned long long)slot,
+		    CAM_BUF_SLOT_LEN, ok ? "as set: the sensor may stream" : "NOT AS SET: no stream");
+		return ok;
+	}
+}
+
+/* Back to how setup found it, as far as setup got: TG off, MODULE_EN and FBC back, camsv3 reset, the cam mux back. */
+static inline void
+cam_sv_teardown(const struct cam_sv_io *io, const struct cam_sv_state *st, char *out, size_t len, size_t *op)
+{
+	uint32_t v;
+
+	if (st->stage >= SV_RESET) {
+		(void)cam_sv_wr(io, SV_TG_VF_CON, 0, &v);
+		(void)cam_sv_wr(io, SV_MODULE_EN, st->module_en, &v);
+		(void)cam_sv_wr(io, SV_FBC_CTL1, st->fbc, &v);
+		CAM_SV_SAY("cam: step 4: camsv3 reset after: %s\n", cam_sv_reset(io) ? "done" : "NOT DONE in 10 ms");
+	}
+	if (st->stage >= SV_MUX) {
+		v = st->mux;
+		(void)io->rx(io->ctx, true, CAM_MUX_CTRL1, &v);
+		CAM_SV_SAY("cam: step 4: cam mux back: %08x\n", v);
+	}
+}
+
+/* The frame's shape from the fill pattern: no content. */
+struct cam_sv_shape {
+	uint32_t lines, first, last, min, max;          /* lines with data; bytes written per such line */
+	uint32_t beyond, slot, guard;                   /* bytes changed past the frame, in the slot, in the guard */
+};
+
+static inline void
+cam_sv_analyse(const uint8_t *b, struct cam_sv_shape *s)
+{
+	uint32_t y, x, n;
+
+	*s = (struct cam_sv_shape){ 0, 0, 0, 0xffffffffu, 0, 0, 0, 0 };
+	for (y = 0; y < CAM_SV_LINES; y++) {
+		for (x = CAM_SV_STRIDE; x > 0 && b[(size_t)y * CAM_SV_STRIDE + x - 1] == CAM_BUF_FILL; x--) {
+		}
+		if (x == 0) {
+			continue;
+		}
+		s->first = s->lines ? s->first : y;
+		s->last = y;
+		s->lines++;
+		s->min = x < s->min ? x : s->min;
+		s->max = x > s->max ? x : s->max;
+	}
+	s->min = s->lines ? s->min : 0;
+	for (n = CAM_SV_FRAME; n < CAM_BUF_FRAME_AREA; n++) {
+		s->beyond += b[n] != CAM_BUF_FILL;
+	}
+	for (n = CAM_BUF_SLOT; n < CAM_BUF_SLOT + CAM_BUF_SLOT_LEN; n++) {
+		s->slot += b[n] != CAM_BUF_FILL;
+	}
+	for (n = CAM_BUF_SLOT + CAM_BUF_SLOT_LEN; n < CAM_BUF_SIZE; n++) {
+		s->guard += b[n] != CAM_BUF_FILL;
+	}
+}
+#endif

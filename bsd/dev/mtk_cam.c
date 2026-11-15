@@ -21,6 +21,11 @@
  *    SENINF's gate: osfmk/arm64/mt6781_cam.c) and set up from the table in CAM_RX_TABLE (mtk_cam_rx.h) if it hashes
  *    to FNV; the JN1 streams for 200 ms while the receiver's counters are read; then stream off, the receiver's
  *    enables put back, its power off, and step 1's off. Nothing is powered unless the table checks out.
+ * 4  only on the USB link's "cam frame RXFNV SVFNV": step 3, and before the stream, camsv3's path (CAMSYS gates, SMI,
+ *    larb13's camsv ports physical: osfmk/arm64/mt6781_cam.c) and camsv3 itself from the table in CAM_SV_TABLE
+ *    (mtk_cam_sv.h), its DMA into CAM_BUF_SIZE bytes allocated at boot; the stream starts only if the DMA's address
+ *    and sizes read back as set. One frame, then all of it off; the frame's shape is logged (never its content) and
+ *    the frame written to CAM_FRAME_FILE.
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
 #include <stdbool.h>
@@ -35,9 +40,14 @@
 #include <sys/fcntl.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
+#include <arm/caches_internal.h>
+#include <vm/pmap.h>
+#include <vm/vm_kern.h>
+#include <vm/vm_kern_xnu.h>
 #include "mtk_cam_ldo.h"
 #include "mtk_cam_jn1.h"
 #include "mtk_cam_rx.h"
+#include "mtk_cam_sv.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern int mapple_i2c_xfer_bus(uint32_t bus, uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
@@ -49,6 +59,9 @@ extern size_t mt6781_cam_pin(int op, char *out, size_t len, bool *ok);
 extern size_t mt6781_cam_rx_power(bool on, char *out, size_t len, bool *ok);
 extern bool mt6781_cam_rx_allowed_pa(uint32_t pa);
 extern bool mt6781_cam_rx_rw(bool write, uint32_t pa, uint32_t *v);
+extern size_t mt6781_cam_sv_power(bool on, char *out, size_t len, bool *ok);
+extern bool mt6781_cam_sv_rw(bool write, uint32_t off, uint32_t *v);
+extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 void mtk_cam_start(void);                                                               /* MTKPwrap::start */
 void mtk_cam_link(const char *args, char *out, size_t outLen);                          /* bsd/dev/usb_link.c */
 
@@ -58,6 +71,11 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 #define UP_MS           2000
 #define CAM_RX_TABLE    "/private/var/root/cam-seninf.txt"
 #define STREAM_SAMPLES  7       /* 200 ms of a 30 fps stream, 33 ms apart */
+#define CAM_SV_TABLE    "/private/var/root/cam-camsv.txt"
+#define CAM_FRAME_FILE  "/private/var/root/cam-frame.raw"
+#define FRAME_WAIT_MS   100     /* for the JN1's frame count to move once camsv3's TG is on */
+#define FRAME_HALF_MS   16      /* then the TG goes off half a frame later: it stops at that frame's end */
+#define FRAME_END_MS    40
 #define JN1_BOOT_MS     10      /* on top of MCLK's 2 ms: Android reads the ID ~6 ms after MCLK, the Hot 20 ~13 ms */
 #define MT6781_CAM_RST_LOW      0       /* mt6781_cam.h */
 #define MT6781_CAM_RST_HIGH     1
@@ -68,6 +86,9 @@ static LCK_GRP_DECLARE(cam_grp, "mp_cam");
 static LCK_MTX_DECLARE(cam_lock, &cam_grp);
 static uint32_t steps;
 static char boot_line[2048];
+static vm_offset_t cam_buf;     /* step 4's DMA buffer, allocated at boot with mp_cam_steps >= 5, never freed */
+static uint64_t cam_buf_pa;
+static bool frame_taken;
 
 /* RST of the four sensors, the LDO chip's enable, their MCLK pins (CMMCLKn: mode 1, GPIO60 mode 3), I2C2 and I2C4 */
 static const struct {
@@ -249,8 +270,103 @@ rx_find(const struct cam_rx_tbl *tb, uint32_t pa)
  * of it undone, whatever failed. The checks: the JN1's frame count (0x0005) moves; the receiver's size words read
  * Android's 4080x3072; its packet counter moves; its CSI-2 status shows no bit Android's didn't.
  */
+static bool
+sv_rw(__unused void *c, bool write, uint32_t off, uint32_t *v)
+{
+	return mt6781_cam_sv_rw(write, off, v);
+}
+
 static void
-rx_stream(const struct cam_rx_tbl *tb, const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
+sv_wait(__unused void *c, uint32_t ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static const struct cam_sv_io sv_io = { NULL, sv_rw, rx_rw, sv_wait };
+static struct cam_sv_state sv_st;
+
+/* Step 4 before the stream: the buffer filled and cleaned to memory, camsv3's path, camsv3. True: the JN1 may stream. */
+static bool
+frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
+{
+	size_t o = *op;
+	bool ok = false;
+
+	memset((void *)cam_buf, CAM_BUF_FILL, CAM_BUF_SIZE);
+	clean_dcache64((addr64_t)cam_buf_pa, CAM_BUF_SIZE, TRUE);
+	sv_st.stage = SV_NOTHING;
+	o += mt6781_cam_sv_power(true, out + (o < len ? o : len), o < len ? len - o : 0, &ok);
+	ok = ok && cam_sv_setup(sv, &sv_io, cam_buf_pa, &sv_st, out, len, &o);
+	*op = o;
+	return ok;
+}
+
+/*
+ * One frame: camsv3's TG on, the JN1's frame count watched; half a frame after it moves the TG goes off (it stops at
+ * that frame's end). camsv3's interrupt status (read-clear, the kernel's on XNU) is collected throughout.
+ */
+static void
+frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
+{
+	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, off_at = 0, size = 0, fbc0 = 0, fbc = 0, sof = 0, b;
+	uint8_t fc0 = 0xff, fc = 0xff;
+	size_t o = *op;
+
+	(void)jio->rd(jio->ctx, 0x0005, &fc0, 1);
+	(void)sv_rw(NULL, false, SV_FBC_CTL2, &fbc0);
+	v = 1;
+	(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
+	for (t = 1; t <= FRAME_WAIT_MS + FRAME_HALF_MS + FRAME_END_MS; t++) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+		if (sv_rw(NULL, false, SV_INT_STATUS, &v)) {
+			ints |= v;
+			for (b = 0; b < 32; b++) {
+				nint[b] += (v >> b) & 1;
+			}
+		}
+		if (!moved && jio->rd(jio->ctx, 0x0005, &fc, 1) && fc != fc0) {
+			moved = t;
+		}
+		if (!off_at && ((moved && t >= moved + FRAME_HALF_MS) || t == FRAME_WAIT_MS)) {
+			v = 0;
+			(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
+			off_at = t;
+		}
+		if (off_at && t >= off_at + FRAME_END_MS) {
+			break;
+		}
+	}
+	(void)sv_rw(NULL, false, SV_TG_SIZE, &size);
+	(void)sv_rw(NULL, false, SV_FBC_CTL2, &fbc);
+	(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &sof);
+	frame_taken = true;
+	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, TG off at %u ms; TG size %#x (%u x %u); "
+	    "FBC %08x -> %08x; DMA status %#x\n", moved, moved ? "" : " (NEVER)", off_at, size, size >> 16,
+	    size & 0xffff, fbc0, fbc, sof);
+	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
+	for (b = 0; b < 32; b++) {
+		if (nint[b]) {
+			say(" %u x%u", b, nint[b]);
+		}
+	}
+	say("\n");
+	*op = o;
+}
+
+static void
+frame_teardown(char *out, size_t len, size_t *op)
+{
+	size_t o = *op;
+	bool ok;
+
+	cam_sv_teardown(&sv_io, &sv_st, out, len, &o);
+	o += mt6781_cam_sv_power(false, out + (o < len ? o : len), o < len ? len - o : 0, &ok);
+	*op = o;
+}
+
+static void
+rx_stream(const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv, const struct cam_jn1_io *jio, char *out,
+    size_t len, size_t *op)
 {
 	static uint32_t pre[CAM_RX_MAX], first[CAM_RX_MAX], last[CAM_RX_MAX];
 	static const uint32_t key[4] = { 0x1a004d30, 0x1a004508, 0x1a004adc, 0x1a004ac8 };    /* sizes, packets, status */
@@ -261,19 +377,26 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_jn1_io *jio, char *out, 
 	bool pwr = false, streamed = false, sent = false;
 	int at;
 
+	sv_st.stage = SV_NOTHING;
+
 	o += mt6781_cam_rx_power(true, out + (o < len ? o : len), o < len ? len - o : 0, &pwr);
 	if (pwr) {
 		done = cam_rx_write(tb, &io, pre, out, len, &o);
 	}
 	if (pwr && done == tb->nw && jio->late(jio->ctx)) {
 		say("cam: step 3: past %u ms since power-up began: no stream\n", UP_MS);
+	} else if (pwr && done == tb->nw && sv != NULL && !frame_setup(sv, out, len, &o)) {
+		say("cam: step 4: no stream\n");
 	} else if (pwr && done == tb->nw) {
 		jio->wait_ms(jio->ctx, 5);
 		sent = jio->wr(jio->ctx, 0x0100, 0x01, 1);
 		jio->wait_ms(jio->ctx, 5);
 		say("cam: step 3: stream on: %s\n", sent ? "0x0100 <- 01" : "0x0100 <- 01 not answered");
 		streamed = true;
-		for (k = 0; sent && k < STREAM_SAMPLES; k++) {
+		if (sent && sv != NULL) {
+			frame_capture(jio, out, len, &o);
+		}
+		for (k = 0; sent && sv == NULL && k < STREAM_SAMPLES; k++) {
 			if (k > 0) {
 				jio->wait_ms(jio->ctx, 33);
 			}
@@ -292,11 +415,11 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_jn1_io *jio, char *out, 
 			}
 			say("\n");
 		}
-		for (i = tb->nw; sent && i < tb->n; i++) {
+		for (i = tb->nw; sent && sv == NULL && i < tb->n; i++) {
 			say("cam: step 3: r %08x %08x -> %08x (Android %08x)%s\n", tb->addr[i], first[i], last[i], tb->val[i],
 			    first[i] != last[i] ? " moves" : "");
 		}
-		if (sent) {
+		if (sent && sv == NULL) {
 			int sz0 = rx_find(tb, key[0]), sz1 = rx_find(tb, key[1]), pk = rx_find(tb, key[2]), st = rx_find(tb, key[3]);
 
 			say("cam: step 3: frame count %s, sizes %s, packets %s, CSI-2 status bits Android didn't have %#x\n",
@@ -304,6 +427,9 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_jn1_io *jio, char *out, 
 			    last[sz1] == tb->val[sz1] ? "as Android" : "NOT AS ANDROID", pk >= 0 && first[pk] != last[pk] ?
 			    "counted" : "NOT COUNTED", st >= 0 ? last[st] & ~tb->val[st] : 0xffffffffu);
 		}
+	}
+	if (pwr && sv != NULL) {
+		frame_teardown(out, len, &o);
 	}
 	if (streamed) {
 		(void)jio->wr(jio->ctx, 0x0100, 0x00, 1);
@@ -322,7 +448,7 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_jn1_io *jio, char *out, 
 
 /* Steps 1, 2 (init) and 3 (tb). Under cam_lock. */
 static size_t
-power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb)
+power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv)
 {
 	const struct cam_seq *q;
 	uint8_t en0, en, now;
@@ -388,7 +514,7 @@ power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb)
 		delay_for_interval(JN1_BOOT_MS, NSEC_PER_MSEC);
 		(void)jn1_id("step 1, 12 ms after MCLK", out, len, &o);
 		if ((init || tb != NULL) && cam_jn1_setup(&io, out, len, &o) && tb != NULL) {
-			rx_stream(tb, &io, out, len, &o);
+			rx_stream(tb, sv, &io, out, len, &o);
 		}
 	}
 
@@ -414,51 +540,95 @@ power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb)
 	return o;
 }
 
-/*
- * "cam stream FNV": the table read and checked (form, FNV, every address the receiver's), then steps 1-3. The whole
- * output goes to the kernel log, a line at a time; the link gets its end.
- */
-static void
-stream_cmd(const char *arg, char *out, size_t outLen)
+/* 8 lower-case hex digits at *arg (after spaces) into *v; false otherwise. */
+static bool
+fnv_arg(const char **arg, uint32_t *v)
 {
-	static char text[CAM_RX_MAX * 20 + 1], full[12288];
-	static struct cam_rx_tbl tb;
+	const char *a = *arg;
+	size_t n = 0;
+
+	while (*a == ' ') {
+		a++;
+	}
+	for (*v = 0; (*a >= '0' && *a <= '9') || (*a >= 'a' && *a <= 'f'); a++, n++) {
+		*v = *v << 4 | (uint32_t)(*a <= '9' ? *a - '0' : *a - 'a' + 10);
+	}
+	*arg = a;
+	return n == 8;
+}
+
+/* A table file read, its FNV-1a checked against want and its form by parse; NULL when it checks out. */
+static const char *
+load_table(const char *path, uint32_t want, struct cam_rx_tbl *tb,
+    const char *(*parse)(const char *t, size_t len, struct cam_rx_tbl *tb), char *text, size_t max)
+{
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
-	const char *why = NULL, *line, *nl;
-	uint32_t want = 0, i;
 	int resid = 0, err;
-	size_t n = 0, o;
+	size_t n;
 
-	while (*arg == ' ') {
-		arg++;
-	}
-	for (; (*arg >= '0' && *arg <= '9') || (*arg >= 'a' && *arg <= 'f'); arg++, n++) {
-		want = want << 4 | (uint32_t)(*arg <= '9' ? *arg - '0' : *arg - 'a' + 10);
-	}
-	if (n != 8) {
-		snprintf(out, outLen, "cam: usage: cam stream FNV (the table's FNV-1a, 8 lower-case hex digits)\n");
-		return;
-	}
-	if ((err = vnode_open(CAM_RX_TABLE, FREAD, 0, 0, &vp, ctx)) == 0) {
-		err = vn_rdwr(UIO_READ, vp, (caddr_t)text, sizeof(text), 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
+	if ((err = vnode_open(path, FREAD, 0, 0, &vp, ctx)) == 0) {
+		err = vn_rdwr(UIO_READ, vp, (caddr_t)text, (int)max, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx),
 		    &resid, vfs_context_proc(ctx));
 		vnode_close(vp, FREAD, ctx);
 	}
-	n = sizeof(text) - (size_t)resid;
+	n = max - (size_t)resid;
 	if (err != 0) {
-		snprintf(out, outLen, "cam: step 3: %s: error %d: nothing done\n", CAM_RX_TABLE, err);
+		return "not readable";
+	}
+	if (n == max) {
+		return "longer than a table can be";
+	}
+	if (cam_rx_fnv(text, n) != want) {
+		return "its FNV isn't the one given";
+	}
+	return parse(text, n, tb);
+}
+
+/* The frame, written for `pull` (5104 x 3072 bytes: line pitch 5104, 5100 of them the line). */
+static int
+frame_write(void)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int resid = 0, err;
+
+	if ((err = vnode_open(CAM_FRAME_FILE, O_CREAT | O_TRUNC | FWRITE | O_NOFOLLOW, 0600, VNODE_LOOKUP_NOFOLLOW, &vp,
+	    ctx)) != 0) {
+		return err;
+	}
+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)cam_buf, (int)CAM_SV_FRAME, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
+	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
+	vnode_close(vp, FWRITE, ctx);
+	return err ? err : resid ? EIO : 0;
+}
+
+/*
+ * "cam stream RXFNV" (step 3) and "cam frame RXFNV SVFNV" (step 4): the tables read and checked, then the steps; for
+ * a frame, once all is off, its shape and the file. The whole output goes to the kernel log, a line at a time; the
+ * link gets its end.
+ */
+static void
+stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
+{
+	static char text[CAM_RX_MAX * 20 + 1], full[16384];
+	static struct cam_rx_tbl tb, sv;
+	struct cam_sv_shape sh;
+	const char *why, *line, *nl;
+	uint32_t want = 0, want_sv = 0, i;
+	size_t n, o;
+	int err;
+
+	if (!fnv_arg(&arg, &want) || (frame && !fnv_arg(&arg, &want_sv))) {
+		snprintf(out, outLen, "cam: usage: cam stream RXFNV | cam frame RXFNV SVFNV (each table's FNV-1a, 8 "
+		    "lower-case hex digits)\n");
 		return;
 	}
-	if (n == sizeof(text)) {
-		why = "longer than a table can be";
-	} else if (cam_rx_fnv(text, n) != want) {
-		snprintf(out, outLen, "cam: step 3: %s: FNV %08x, not %08x: nothing done\n", CAM_RX_TABLE, cam_rx_fnv(text, n),
-		    want);
+	if (frame && cam_buf == 0) {
+		snprintf(out, outLen, "cam: step 4: no buffer (allocated at boot with mp_cam_steps >= 5): nothing done\n");
 		return;
-	} else {
-		why = cam_rx_parse(text, n, &tb);
 	}
+	why = load_table(CAM_RX_TABLE, want, &tb, cam_rx_parse, text, sizeof(text));
 	for (i = 0; why == NULL && i < tb.n; i++) {
 		if (!mt6781_cam_rx_allowed_pa(tb.addr[i])) {
 			why = "an address outside the receiver's";
@@ -468,9 +638,27 @@ stream_cmd(const char *arg, char *out, size_t outLen)
 		snprintf(out, outLen, "cam: step 3: %s: %s: nothing done\n", CAM_RX_TABLE, why);
 		return;
 	}
+	if (frame && (why = load_table(CAM_SV_TABLE, want_sv, &sv, cam_sv_parse, text, sizeof(text))) != NULL) {
+		snprintf(out, outLen, "cam: step 4: %s: %s: nothing done\n", CAM_SV_TABLE, why);
+		return;
+	}
 	o = (size_t)snprintf(full, sizeof(full), "cam: step 3: table %s: %u writes, %u reads, FNV %08x\n", CAM_RX_TABLE,
 	    tb.nw, tb.n - tb.nw, want);
-	o += power(full + o, sizeof(full) - o, true, &tb);
+	if (frame) {
+		o += (size_t)snprintf(full + o, sizeof(full) - o, "cam: step 4: table %s: %u writes, FNV %08x; buffer %#llx, "
+		    "%u bytes\n", CAM_SV_TABLE, sv.nw, want_sv, (unsigned long long)cam_buf_pa, CAM_BUF_SIZE);
+	}
+	frame_taken = false;
+	o += power(full + o, sizeof(full) - o, true, &tb, frame ? &sv : NULL);
+	if (frame && frame_taken && o < sizeof(full)) {
+		flush_dcache64((addr64_t)cam_buf_pa, CAM_BUF_SIZE, TRUE);
+		cam_sv_analyse((const uint8_t *)cam_buf, &sh);
+		err = frame_write();
+		o += (size_t)snprintf(full + o, sizeof(full) - o, "cam: step 4: frame: %u lines with data (%u to %u), %u to %u "
+		    "bytes a line (a RAW10 line is %u); %u bytes changed past the frame, %u in the second DMA's slot, %u in "
+		    "the guard%s; %s: %s\n", sh.lines, sh.first, sh.last, sh.min, sh.max, CAM_SV_LINE, sh.beyond, sh.slot,
+		    sh.guard, sh.guard ? " (WRITTEN PAST THE SLOT)" : "", CAM_FRAME_FILE, err ? "NOT WRITTEN" : "written");
+	}
 	for (line = full; *line != 0; line = nl + 1) {
 		if ((nl = strchr(line, '\n')) == NULL) {
 			printf("%s\n", line);
@@ -490,7 +678,7 @@ stream_cmd(const char *arg, char *out, size_t outLen)
 void
 mtk_cam_link(const char *args, char *out, size_t outLen)
 {
-	bool pwr, init, stream;
+	bool pwr, init, stream, frame;
 
 	while (*args == ' ') {
 		args++;
@@ -498,15 +686,17 @@ mtk_cam_link(const char *args, char *out, size_t outLen)
 	pwr = strncmp(args, "power", 5) == 0;
 	init = strncmp(args, "init", 4) == 0;
 	stream = strncmp(args, "stream", 6) == 0;
-	if (steps < (stream ? 4u : init ? 3u : pwr ? 2u : 1u)) {
-		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr || init || stream ? "powered" : "read");
+	frame = strncmp(args, "frame", 5) == 0;
+	if (steps < (frame ? 5u : stream ? 4u : init ? 3u : pwr ? 2u : 1u)) {
+		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr || init || stream || frame ? "powered" :
+		    "read");
 		return;
 	}
 	lck_mtx_lock(&cam_lock);
-	if (stream) {
-		stream_cmd(args + 6, out, outLen);
+	if (stream || frame) {
+		stream_cmd(args + (frame ? 5 : 6), frame, out, outLen);
 	} else if (pwr || init) {
-		power(out, outLen, init, NULL);
+		power(out, outLen, init, NULL, NULL);
 	} else {
 		status(out, outLen);
 	}
@@ -543,11 +733,22 @@ mtk_cam_start(void)
 	if (record == 0) {
 		steps = 0;
 	}
-	if (steps > 4) {
-		printf("cam: mp_cam_steps=%u: only steps 0 to 3 are there, taken as 4\n", steps);
-		steps = 4;
+	if (steps > 5) {
+		printf("cam: mp_cam_steps=%u: only steps 0 to 4 are there, taken as 5\n", steps);
+		steps = 5;
 	}
 	printf("cam: mp_cam_steps=%u%s\n", steps, record == 0 ? " (safe boot)" : "");
+	if (steps >= 5) {
+		/* below 4 GB: camsv3's DMA gets physical addresses with ADDR_BIT32 cleared */
+		if (kmem_alloc_contig(kernel_map, &cam_buf, CAM_BUF_SIZE, PAGE_MASK, (ppnum_t)(atop_64(1ULL << 32) - 1), 0,
+		    KMA_DATA | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+			cam_buf = 0;
+		} else {
+			cam_buf_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)cam_buf));
+		}
+		printf("cam: step 4: buffer %u bytes at %#llx%s\n", CAM_BUF_SIZE, (unsigned long long)cam_buf_pa,
+		    cam_buf ? "" : ": NOT ALLOCATED");
+	}
 	if (steps >= 1 && kernel_thread_start(boot_status, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
 	}

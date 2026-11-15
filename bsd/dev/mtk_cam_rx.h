@@ -60,14 +60,12 @@ cam_rx_hex8(const char *s, uint32_t *v)
 	return true;
 }
 
-/* NULL when t is a table: well-formed lines, W before R, at most CAM_RX_MAX, the restore lines where expected. */
+/* NULL when t is a table: well-formed lines, W before R, at most CAM_RX_MAX. */
 static inline const char *
-cam_rx_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
+cam_tbl_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
 {
-	size_t i;
-
 	tb->n = tb->nw = 0;
-	for (i = 0; i < len; i += 20) {
+	for (size_t i = 0; i < len; i += 20) {
 		const char *l = t + i;
 
 		if (len - i < 20 || (l[0] != 'W' && l[0] != 'R') || l[1] != ' ' || l[10] != ' ' || l[19] != '\n') {
@@ -85,12 +83,21 @@ cam_rx_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
 		tb->nw += l[0] == 'W';
 		tb->n++;
 	}
-	for (i = 0; i < CAM_RX_N(cam_rx_restore); i++) {
+	return NULL;
+}
+
+/* The receiver's table: a table whose put-back lines are where the off path expects them. */
+static inline const char *
+cam_rx_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
+{
+	const char *why = cam_tbl_parse(t, len, tb);
+
+	for (size_t i = 0; why == NULL && i < CAM_RX_N(cam_rx_restore); i++) {
 		if (cam_rx_restore[i].line > tb->nw || tb->addr[cam_rx_restore[i].line - 1] != cam_rx_restore[i].addr) {
-			return "the enables are not on the lines the off path puts back";
+			why = "the enables are not on the lines the off path puts back";
 		}
 	}
-	return NULL;
+	return why;
 }
 
 /* rw: read pa into *v, or write *v then read it back into *v; false = refused (not powered, not allowed). */
