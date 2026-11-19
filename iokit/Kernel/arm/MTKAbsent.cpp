@@ -88,6 +88,11 @@ mapple_gpu_surface_pa(MappleSurface *)
 {
 	return 0;
 }
+
+WEAK void
+mapple_gpu_property_read(IORegistryEntry *, const char *, bool)
+{
+}
 }
 
 /* no GPU: no job is ever pending on a surface */
@@ -104,9 +109,4 @@ WEAK IOReturn
 mapple_gpu_surface_wait(MappleSurface *, uint32_t)
 {
 	return kIOReturnSuccess;
-}
-
-WEAK void
-mapple_gpu_property_read(IORegistryEntry *, const char *, bool)
-{
 }
