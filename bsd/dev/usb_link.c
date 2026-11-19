@@ -28,6 +28,8 @@
 #include <sys/vnode_internal.h>
 #include <sys/proc_internal.h>
 #include <sys/user.h>
+#include <sys/bsdtask_info.h>
+#include <mach/thread_status.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
@@ -1619,13 +1621,22 @@ usblink_stat(char *out, size_t len)
 #undef ST
 }
 
-/* "procs": pid, parent, state, threads, name and the BSD sleeps of its threads. */
+extern struct arm_saved_state *find_user_regs(thread_t);
+
+#define VL_PROC_THREADS 8
+
+/*
+ * "procs": pid, parent, state, threads, name and the BSD sleeps of its threads; for user processes, up to 8
+ * threads each with Mach run state (1 running, 3 waiting, 4 uninterruptible), CPU time and the user registers at
+ * the last kernel entry (x16: the syscall, negative for a Mach trap).
+ */
 static int
 vl_procs_one(proc_t p, __unused void *arg)
 {
 	char wait[96] = "";
 	size_t w = 0;
-	unsigned int threads = 0;
+	unsigned int threads = 0, nth = 0;
+	thread_t th[VL_PROC_THREADS];
 	struct uthread *uth;
 
 	proc_lock(p);
@@ -1635,11 +1646,25 @@ vl_procs_one(proc_t p, __unused void *arg)
 			int n = snprintf(wait + w, sizeof(wait) - w, " %s", uth->uu_wmesg);
 			w = MIN(w + (size_t)MAX(n, 0), sizeof(wait) - 1);
 		}
+		if (proc_pid(p) != 0 && nth < VL_PROC_THREADS) {
+			th[nth] = get_machthread(uth);
+			thread_reference(th[nth]);
+			nth++;
+		}
 	}
 	proc_unlock(p);
 	unsigned int st = (unsigned char)p->p_stat;
 	vl_reply("%5d %5d %c %3u %-20s%s\n", proc_pid(p), proc_ppid(p), st < 6 ? "?IRSTZ"[st] : '?', threads,
 	    proc_best_name(p), wait);
+	for (unsigned int i = 0; i < nth; i++) {
+		struct proc_threadinfo_internal ti = {};
+		bool ok = fill_taskthreadinfo(proc_task(p), thread_tid(th[i]), true, &ti, NULL, NULL) == 0;
+		struct arm_saved_state *r = find_user_regs(th[i]);
+		vl_reply("      tid %llu run %d user %llu ms sys %llu ms pc 0x%llx lr 0x%llx x16 %lld\n", thread_tid(th[i]),
+		    ok ? ti.pth_run_state : -1, ti.pth_user_time / NSEC_PER_MSEC, ti.pth_system_time / NSEC_PER_MSEC,
+		    r ? get_saved_state_pc(r) : 0, r ? get_saved_state_lr(r) : 0, r ? (long long)get_saved_state_reg(r, 16) : 0);
+		thread_deallocate(th[i]);
+	}
 	return PROC_RETURNED;
 }
 
