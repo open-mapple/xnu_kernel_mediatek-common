@@ -29,7 +29,7 @@
  *      at on (mp_fb_bloff, 1 default; 0 leaves the backlight alone).
  *      mp_fb_blmin=N: iOS's levels 1..2047 sent as N..2047 (0 default). mp_fb_blcal=1: the
  *      panel's nits range for CoreBrightness (see mapple_fb_bl_calibration), only with the
- *      light sensor published.
+ *      light sensor published. mp_fb_blsvc=0: no AppleARMBacklight service at all (1 default).
  *   18 IsMainDisplay,
  *   28 GetDotPitch, 72 Enable/DisableNotifications [func, refcon, type, 0]
  * Everything else is accepted and logged once.
@@ -2524,6 +2524,10 @@ mapple_fb_bl_calibration(IOService *b, uint32_t maxNits)
 void
 AppleCLCD::backlightStart(void)
 {
+	uint32_t svc = 1;
+	if (PE_parse_boot_argn("mp_fb_blsvc", &svc, sizeof(svc)) && svc == 0) {
+		return;
+	}
 	AppleARMBacklight *b = OSTypeAlloc(AppleARMBacklight);
 	if (b == NULL || !b->init()) {
 		OSSafeReleaseNULL(b);
