@@ -26,6 +26,8 @@
 #include <sys/proc.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
+#include <sys/proc_internal.h>
+#include <sys/user.h>
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/stat.h>
@@ -1617,6 +1619,30 @@ usblink_stat(char *out, size_t len)
 #undef ST
 }
 
+/* "procs": pid, parent, state, threads, name and the BSD sleeps of its threads. */
+static int
+vl_procs_one(proc_t p, __unused void *arg)
+{
+	char wait[96] = "";
+	size_t w = 0;
+	unsigned int threads = 0;
+	struct uthread *uth;
+
+	proc_lock(p);
+	TAILQ_FOREACH(uth, &p->p_uthlist, uu_list) {
+		threads++;
+		if (uth->uu_wmesg != NULL && w < sizeof(wait) - 1) {
+			int n = snprintf(wait + w, sizeof(wait) - w, " %s", uth->uu_wmesg);
+			w = MIN(w + (size_t)MAX(n, 0), sizeof(wait) - 1);
+		}
+	}
+	proc_unlock(p);
+	unsigned int st = (unsigned char)p->p_stat;
+	vl_reply("%5d %5d %c %3u %-20s%s\n", proc_pid(p), proc_ppid(p), st < 6 ? "?IRSTZ"[st] : '?', threads,
+	    proc_best_name(p), wait);
+	return PROC_RETURNED;
+}
+
 static void
 vl_command(void)
 {
@@ -1778,6 +1804,9 @@ vl_command(void)
 			vl_reply("mappled: not running (no reader on /dev/mapplelink%s) or nothing to send\n",
 			    vd_node ? "" : ", not created yet");
 		}
+	} else if (IS("procs")) {
+		vl_reply("  pid  ppid s thr name                 sleeps\n");
+		proc_iterate(PROC_ALLPROCLIST, vl_procs_one, NULL, NULL, NULL);
 	} else if (IS("rewind")) {
 		uint64_t total = mapple_log_position(), back = UINT64_MAX;
 		(void)vl_arg(&rest, &back);
@@ -1805,7 +1834,7 @@ vl_command(void)
 			delay(5000);
 		}
 	} else if (IS("help")) {
-		vl_reply("ping | stat | peek PA [WORDS] | poke PA VALUE | pmic ADDR [N] | i2c DEV REG N | i2cw DEV REG B.. | i2c8[w] BUS DEV REG N|B.. | bat [poll|lpm on|off] | wifi [status|detect|on|wmt|fw|cap|off] | bt [status|on|up] | torch [status|on|off] | cam [status|power] | touch | cpu [status|gov on|off|set|max ll|big|cci MHz|fast on|off] | gpu [status|mfg|on|off|regs|freq [MHz]|selftest [fault]|probe|publish] | disp [regs|scanout on|off] | push SIZE MODE FNV PATH | pull PATH | run ARGS.. | mappled ps|kill ID|tests | rewind [BYTES] | console [on|off] | panic [TEXT] | reboot\n");
+		vl_reply("ping | stat | peek PA [WORDS] | poke PA VALUE | pmic ADDR [N] | i2c DEV REG N | i2cw DEV REG B.. | i2c8[w] BUS DEV REG N|B.. | bat [poll|lpm on|off] | wifi [status|detect|on|wmt|fw|cap|off] | bt [status|on|up] | torch [status|on|off] | cam [status|power] | touch | cpu [status|gov on|off|set|max ll|big|cci MHz|fast on|off] | gpu [status|mfg|on|off|regs|freq [MHz]|selftest [fault]|probe|publish] | disp [regs|scanout on|off] | push SIZE MODE FNV PATH | pull PATH | run ARGS.. | mappled ps|kill ID|tests | procs | rewind [BYTES] | console [on|off] | panic [TEXT] | reboot\n");
 	} else {
 		vl_reply("unknown command: %s (try help)\n", c);
 	}
