@@ -11,6 +11,25 @@
 
 #define WEAK __attribute__((weak))
 
+extern "C" {
+void bq27z561_link(const char *, char *, size_t);
+void mt6631_wifi_link(const char *, char *, size_t);
+void mtk_bt_link(const char *, char *, size_t);
+void mtk_torch_link(const char *, char *, size_t);
+void mtk_cam_link(const char *, char *, size_t);
+void mapple_gpu_link(const char *, char *, size_t);
+void mt6781_cpufreq_link(const char *, char *, size_t);
+void bq27z561_usb_changed(void);
+void mt6631_wifi_reserve(void);
+void mt6781_cpufreq_start(void);
+void mt6781_cpufreq_ui_activity(void);
+void mtk_audio_start(void);
+void mtk_scp_start(void);
+void mtk_cam_start(void);
+uint64_t mapple_gpu_surface_pa(MappleSurface *);
+void mapple_gpu_property_read(IORegistryEntry *, const char *, bool);
+}
+
 static void
 absent_reply(char *out, size_t len)
 {
