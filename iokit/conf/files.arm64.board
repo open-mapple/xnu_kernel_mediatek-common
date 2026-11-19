@@ -8,3 +8,11 @@ iokit/Kernel/arm/hid/ILI7807S.cpp                          optional iokitcpp
 iokit/Kernel/arm/MTKAbsent.cpp                                  optional iokitcpp
 iokit/Kernel/arm/MappleGPU.cpp                                     optional iokitcpp
 iokit/Kernel/arm/MappleGPUUserClient.cpp                           optional iokitcpp
+iokit/Kernel/arm/MapplePowerSource.cpp                                optional iokitcpp
+iokit/Kernel/arm/BQ27Z561Battery.cpp                                 optional iokitcpp
+iokit/Kernel/arm/MT6631WiFi.cpp                                    optional iokitcpp
+iokit/Kernel/arm/MT6631WLAN.cpp                                    optional iokitcpp
+iokit/Kernel/arm/MappleBluetooth.cpp                               optional iokitcpp
+iokit/Kernel/arm/hid/MTKKeypad.cpp                              optional iokitcpp
+iokit/Kernel/arm/hid/MT6358Keys.cpp                            optional iokitcpp
+iokit/Kernel/arm/hid/GT9896.cpp                              optional iokitcpp
