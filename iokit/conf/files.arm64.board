@@ -1,0 +1,7 @@
+# MediaTek drivers, appended to iokit/conf/files.arm64 by the build
+iokit/Kernel/arm/MappleFramebuffer.cpp                            optional iokitcpp
+iokit/Kernel/arm/MTKPwrap.cpp                                   optional iokitcpp
+iokit/Kernel/arm/MTKEINT.cpp                                    optional iokitcpp
+iokit/Kernel/arm/MT6358PMIC.cpp                                    optional iokitcpp
+iokit/Kernel/arm/MTKIO.cpp                                      optional iokitcpp
+iokit/Kernel/arm/hid/ILI7807S.cpp                          optional iokitcpp

@@ -1,0 +1,2 @@
+# MediaTek drivers, appended to bsd/conf/files by the build
+bsd/dev/usb_link.c			standard
