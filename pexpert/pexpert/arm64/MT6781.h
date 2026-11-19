@@ -38,6 +38,13 @@
 
 #define HAS_GIC_V3                1
 
+/* apple_arm64_cpu.h reads the core type from these; the cores are all one type */
+#define MPIDR_CORETYPE_SHIFT      (16)
+#define MPIDR_CORETYPE_WIDTH      (3)
+#define MPIDR_CORETYPE_MASK       ((1ULL << MPIDR_CORETYPE_WIDTH) - 1)
+#define MPIDR_CORETYPE_ACC_E      (0ULL)
+#define MPIDR_CORETYPE_ACC_P      (1ULL)
+
 #ifndef ASSEMBLER
 #define PLATFORM_PANIC_LOG_DISABLED
 #endif /* ! ASSEMBLER */
