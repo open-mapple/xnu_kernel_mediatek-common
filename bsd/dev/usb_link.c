@@ -1622,6 +1622,8 @@ usblink_stat(char *out, size_t len)
 }
 
 extern struct arm_saved_state *find_user_regs(thread_t);
+extern void mapple_task_kthreads(task_t task, bool runnable_only, void (*out)(const char *fmt, ...));  /* osfmk/kern/exception.c */
+extern vm_offset_t vm_kernel_slide;
 
 #define VL_PROC_THREADS 8
 
@@ -1664,6 +1666,9 @@ vl_procs_one(proc_t p, __unused void *arg)
 		    ok ? ti.pth_run_state : -1, ti.pth_user_time / NSEC_PER_MSEC, ti.pth_system_time / NSEC_PER_MSEC,
 		    r ? get_saved_state_pc(r) : 0, r ? get_saved_state_lr(r) : 0, r ? (long long)get_saved_state_reg(r, 16) : 0);
 		thread_deallocate(th[i]);
+	}
+	if (proc_task(p) != TASK_NULL) {
+		mapple_task_kthreads(proc_task(p), proc_pid(p) == 0, vl_reply);   /* kernel_task: runnable threads only */
 	}
 	return PROC_RETURNED;
 }
@@ -1830,7 +1835,7 @@ vl_command(void)
 			    vd_node ? "" : ", not created yet");
 		}
 	} else if (IS("procs")) {
-		vl_reply("  pid  ppid s thr name                 sleeps\n");
+		vl_reply("kernel slide 0x%lx\n  pid  ppid s thr name                 sleeps\n", (unsigned long)vm_kernel_slide);
 		proc_iterate(PROC_ALLPROCLIST, vl_procs_one, NULL, NULL, NULL);
 	} else if (IS("rewind")) {
 		uint64_t total = mapple_log_position(), back = UINT64_MAX;
