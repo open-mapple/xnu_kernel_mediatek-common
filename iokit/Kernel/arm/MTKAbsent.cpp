@@ -18,6 +18,7 @@ void mtk_bt_link(const char *, char *, size_t);
 void mtk_torch_link(const char *, char *, size_t);
 void mtk_cam_link(const char *, char *, size_t);
 void mapple_gpu_link(const char *, char *, size_t);
+void mtk_gpu_probe_link(const char *, char *, size_t);
 void mt6781_cpufreq_link(const char *, char *, size_t);
 void bq27z561_usb_changed(void);
 void mt6631_wifi_reserve(void);
@@ -64,6 +65,11 @@ mtk_cam_link(const char *, char *out, size_t len)
 }
 WEAK void
 mapple_gpu_link(const char *, char *out, size_t len)
+{
+	absent_reply(out, len);
+}
+WEAK void
+mtk_gpu_probe_link(const char *, char *out, size_t len)
 {
 	absent_reply(out, len);
 }

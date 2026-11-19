@@ -35,4 +35,9 @@
     "     'IOProviderClass' = IOPlatformDevice;" \
     "     'IONameMatch'     = 'ilitek,ili7807s';" \
     "   }," \
+    "   {" \
+    "     'IOClass'         = MappleGPUAccelerator;" \
+    "     'IOProviderClass' = IOPlatformDevice;" \
+    "     'IONameMatch'     = 'mediatek,mt6781-mali';" \
+    "   }," \
     ""

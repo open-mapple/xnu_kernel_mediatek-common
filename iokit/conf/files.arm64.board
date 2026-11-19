@@ -6,3 +6,5 @@ iokit/Kernel/arm/MT6358PMIC.cpp                                    optional ioki
 iokit/Kernel/arm/MTKIO.cpp                                      optional iokitcpp
 iokit/Kernel/arm/hid/ILI7807S.cpp                          optional iokitcpp
 iokit/Kernel/arm/MTKAbsent.cpp                                  optional iokitcpp
+iokit/Kernel/arm/MappleGPU.cpp                                     optional iokitcpp
+iokit/Kernel/arm/MappleGPUUserClient.cpp                           optional iokitcpp
