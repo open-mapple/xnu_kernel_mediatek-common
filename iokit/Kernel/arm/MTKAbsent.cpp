@@ -26,6 +26,8 @@ void mt6781_cpufreq_start(void);
 void mt6781_cpufreq_ui_activity(void);
 void mt6781_cpufreq_gpu_activity(void);
 unsigned mt6781_fmeter_mhz(int, unsigned);
+void mapple_gpu_set_thermal_cap(uint32_t);
+void mapple_gpu_load(uint32_t *, uint32_t *);
 void mtk_audio_start(void);
 void mtk_scp_start(void);
 void mtk_cam_start(void);
@@ -105,6 +107,16 @@ WEAK unsigned
 mt6781_fmeter_mhz(int, unsigned)
 {
 	return 0;
+}
+WEAK void
+mapple_gpu_set_thermal_cap(uint32_t)
+{
+}
+WEAK void
+mapple_gpu_load(uint32_t *busy_pct, uint32_t *mhz)
+{
+	*busy_pct = 0;
+	*mhz = 0;
 }
 WEAK void
 mtk_audio_start(void)
