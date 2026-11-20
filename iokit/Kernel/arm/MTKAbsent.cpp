@@ -24,6 +24,7 @@ void bq27z561_usb_changed(void);
 void mt6631_wifi_reserve(void);
 void mt6781_cpufreq_start(void);
 void mt6781_cpufreq_ui_activity(void);
+void mt6781_cpufreq_gpu_activity(void);
 void mtk_audio_start(void);
 void mtk_scp_start(void);
 void mtk_cam_start(void);
@@ -93,6 +94,10 @@ mt6781_cpufreq_start(void)
 }
 WEAK void
 mt6781_cpufreq_ui_activity(void)
+{
+}
+WEAK void
+mt6781_cpufreq_gpu_activity(void)
 {
 }
 WEAK void

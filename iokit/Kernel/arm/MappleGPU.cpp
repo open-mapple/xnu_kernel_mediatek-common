@@ -47,6 +47,7 @@
 #include "MappleSurface.h"
 
 extern "C" void mt6781_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals);  /* 0183 */
+extern "C" void mt6781_cpufreq_gpu_activity(void);    /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -2525,6 +2526,9 @@ MappleGPUAccelerator::kick(void)
 		if (job != NULL) {
 			startJob(slot, job);
 		}
+	}
+	if (fQueue[0] != NULL || fQueue[1] != NULL || fRunning[0] != NULL || fRunning[1] != NULL) {
+		mt6781_cpufreq_gpu_activity();
 	}
 	fastArm();
 }

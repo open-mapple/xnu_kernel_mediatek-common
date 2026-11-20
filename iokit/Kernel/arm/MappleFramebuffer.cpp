@@ -111,6 +111,7 @@
 extern "C" int mapple_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void (*mapple_fb_panic_hook)(void);   /* pexpert/arm/pe_serial.c */
 extern "C" void mt6781_cpufreq_ui_activity(void);        /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
+extern "C" void mt6781_cpufreq_gpu_activity(void);       /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
 extern "C" void mapple_ufs_safe_clear(void);                /* bsd/dev/mapple_ufs.c */
 
 #if defined(MT6781)
@@ -1045,6 +1046,7 @@ AppleCLCD::presentQueued(const uint8_t *recs, uint32_t n, bool early)
 			fGpuTicks++;
 			fGpuWaits++;
 			mapple_fb_gpu_waits++;   /* 0137: the GPU governor boosts */
+			mt6781_cpufreq_gpu_activity();
 			return -1;
 		}
 		pick = (int)n - 1;
