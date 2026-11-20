@@ -440,7 +440,8 @@ private:
 	uint32_t fDvfsFastMax;              /* mp_gpu_freqmax's OPP, for when the driver takes the rails over from LK */
 	uint64_t fBusyStart, fBusyNs, fWindowStart, fDvfsUpMs, fDvfsUps, fDvfsDowns;
 	uint64_t fBusyTotal;            /* KA1 busy_ns: absolute time with a job running, since boot */
-	bool     fDvfsBoost;                /* 0137 mp_gpu_boost: fastest OPP while the display waits for frames */
+	bool     fDvfsBoost;                /* 0137 mp_gpu_boost: faster while the display waits for frames */
+	uint32_t fDvfsBoostMHz, fDvfsHoldMs, fDvfsDownMHz;     /* ramp and hold ("gpu dvfs boost|hold|down N") */
 	uint32_t fDvfsSeenWaits;
 	uint64_t fDvfsBoosts;
 	uint64_t fOppAbs[64], fOppSince;    /* absolute time powered at each OPP since "gpu dvfs reset" */

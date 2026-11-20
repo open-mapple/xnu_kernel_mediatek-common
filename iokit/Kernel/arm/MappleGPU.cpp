@@ -202,9 +202,11 @@ extern "C" unsigned mt6781_fmeter_mhz(int ckgen, unsigned id);   /* osfmk/arm64/
 #define JOB_TIMEOUT_AFTER_FAULT_MS 500  /* fragment chains after a fault without reset (TTRX_3076 watch) */
 #define TIMER_MS                250
 #define DVFS_WINDOW_MS          50      /* governor sampling period */
-#define DVFS_UP_PCT             85      /* busier than this: fastest OPP */
-#define DVFS_TARGET_PCT         70      /* lower: the OPP that would be this busy */
-#define DVFS_HOLD_MS            200     /* no step down this soon after a step up */
+#define DVFS_UP_PCT             85      /* busier than this: up to the clock that would be DVFS_TARGET_PCT busy */
+#define DVFS_TARGET_PCT         70      /* never down below the clock that would be this busy */
+#define DVFS_BOOST_MHZ          150     /* up this much for each window in which a vsync waited for the GPU */
+#define DVFS_HOLD_MS            500     /* no step down this soon after a rise */
+#define DVFS_DOWN_MHZ           100     /* then down at most this much per window */
 #define HEAP_CHUNK              (2ull << 20)
 #define GPU_MEMORY_LIMIT        (768ll << 20)  /* default of boot-arg mp_gpu_memtotal (MiB) */
 #define GPU_PROCESS_LIMIT       (384ll << 20)  /* default of boot-arg mp_gpu_mem (MiB, per process) */
@@ -955,6 +957,9 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 1;
 	PE_parse_boot_argn_alias("mp_gpu_boost", "vivagpuboost", &flag, sizeof(flag));
 	fDvfsBoost = flag != 0;
+	fDvfsBoostMHz = DVFS_BOOST_MHZ;
+	fDvfsHoldMs = DVFS_HOLD_MS;
+	fDvfsDownMHz = DVFS_DOWN_MHZ;
 	flag = 1;
 	PE_parse_boot_argn_alias("mp_gpu_fastkick", "vivagpufastkick", &flag, sizeof(flag));
 	fFastKick = flag != 0;
@@ -3487,12 +3492,44 @@ MappleGPUAccelerator::jobTimer(OSObject *owner, IOTimerEventSource *src __unused
 }
 
 /*
- * DVFS governor (mp_gpu_dvfs=1, default): every DVFS_WINDOW_MS, the share of time a chain was on the hardware.
- * Busier than DVFS_UP_PCT: straight to the fastest OPP (mp_gpu_freqmax); otherwise, no sooner than DVFS_HOLD_MS
- * after a step up, down to the slowest OPP that would still be at most DVFS_TARGET_PCT busy, never below
- * mp_gpu_freq. setOpp() steps the rails 50 mV at a time with jobs running (about 1 ms, gated). Idle at the floor:
- * the timer stops until the next job.
+ * DVFS governor (mp_gpu_dvfs=1): every DVFS_WINDOW_MS, the share of time a chain was on the hardware. A window in
+ * which a vsync waited for the GPU raises the clock by fDvfsBoostMHz (home swipes keep the GPU about 6 % busy, so the
+ * load alone never holds a clock); busier than DVFS_UP_PCT raises it to the clock that would be DVFS_TARGET_PCT
+ * busy. After a rise nothing goes down for fDvfsHoldMs; then down fDvfsDownMHz per window, never below the clock
+ * that would be DVFS_TARGET_PCT busy. Within mp_gpu_freq..mp_gpu_freqmax and the caps. setOpp() steps the rails
+ * 50 mV at a time with jobs running (about 1 ms, gated). Idle at the floor: the timer stops until the next job.
  */
+
+/* The governor's next clock in MHz, before the OPP table and the limits (no device state: checked on the Mac). */
+static uint32_t
+dvfsWantMHz(uint32_t cur, uint32_t pct, bool boost, bool held, uint32_t boostMHz, uint32_t downMHz)
+{
+	uint32_t need = cur * pct / DVFS_TARGET_PCT;
+	uint32_t want = cur;
+	if (boost) {
+		want = cur + boostMHz;
+	}
+	if (pct >= DVFS_UP_PCT) {
+		want = MAX(want, need);
+	}
+	if (want == cur && !held) {
+		want = MAX(cur > downMHz ? cur - downMHz : 0, need);
+		want = MIN(want, cur);
+	}
+	return want;
+}
+
+/* The slowest OPP at or above `mhz` (the fastest one if none). */
+static uint32_t
+oppAtLeastMHz(uint32_t mhz)
+{
+	for (uint32_t i = OPP_COUNT; i-- > 0;) {
+		if (gMappleOpp[i].khz >= mhz * 1000) {
+			return i;
+		}
+	}
+	return 0;
+}
 /* The lower of Low Power Mode's and the thermal ceiling (0: none). */
 static uint32_t
 capMHz(void)
@@ -3585,22 +3622,17 @@ MappleGPUAccelerator::dvfsSample(void)
 	bool boost = fDvfsBoost && waits != fDvfsSeenWaits;
 	fDvfsSeenWaits = waits;
 	if (boost) {
-		want = fast;            /* 0137: a frame missed its vsync waiting for us (bursty load averages low) */
-		fDvfsBoosts++;
+		fDvfsBoosts++;          /* 0137: a frame missed its vsync waiting for us (bursty load averages low) */
 	}
-	if (pct >= DVFS_UP_PCT || boost) {
-		want = fast;
-	} else if (msec - fDvfsUpMs >= DVFS_HOLD_MS) {
-		uint32_t khz = (uint32_t)((uint64_t)gMappleOpp[cur].khz * pct / DVFS_TARGET_PCT);
-		while (want + 1 < OPP_COUNT && gMappleOpp[want + 1].khz >= khz) {
-			want++;         /* slower while still fast enough */
-		}
+	uint32_t curMHz = gMappleOpp[cur].khz / 1000;
+	uint32_t wantMHz = dvfsWantMHz(curMHz, pct, boost, msec - fDvfsUpMs < fDvfsHoldMs, fDvfsBoostMHz, fDvfsDownMHz);
+	if (wantMHz > curMHz) {
+		fDvfsUpMs = msec;       /* the hold restarts at every rise, also one the ceiling stops */
 	}
-	want = MIN(MAX(want, fast), fOpp);
+	want = MIN(MAX(oppAtLeastMHz(wantMHz), fast), fOpp);
 	if (want != cur) {
 		if (gMappleOpp[want].khz > gMappleOpp[cur].khz) {
 			fDvfsUps++;
-			fDvfsUpMs = msec;
 		} else {
 			fDvfsDowns++;
 		}
@@ -4348,6 +4380,12 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				fDvfs = true;
 			} else if (strncmp(args, "dvfs off", 8) == 0) {
 				fDvfs = false;
+			} else if (strncmp(args, "dvfs boost ", 11) == 0) {
+				fDvfsBoostMHz = (uint32_t)strtoul(args + 11, NULL, 10);
+			} else if (strncmp(args, "dvfs hold ", 10) == 0) {
+				fDvfsHoldMs = (uint32_t)strtoul(args + 10, NULL, 10);
+			} else if (strncmp(args, "dvfs down ", 10) == 0) {
+				fDvfsDownMHz = (uint32_t)strtoul(args + 10, NULL, 10);
 			} else if (strncmp(args, "dvfs reset", 10) == 0) {
 				bzero(fOppAbs, sizeof(fOppAbs));
 				fOppSince = mach_absolute_time();
@@ -4359,6 +4397,8 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    fLkRails ? " (LK's rails)" : "", gMappleOpp[fOpp].khz / 1000, gMappleOpp[MIN(fDvfsFast, fOpp)].khz / 1000,
 			    gMappleGPUCapMHz, gMappleGPUThermalCapMHz, gMappleOpp[fClockOpp].khz / 1000, fLoadPct, fDvfsUps,
 			    fDvfsDowns, fDvfsBoosts, fRailSteps, fRailErrors);
+			say(o, end, "ramp: up %u MHz per window with a display wait, hold %u ms, down %u MHz per window\n",
+			    fDvfsBoostMHz, fDvfsHoldMs, fDvfsDownMHz);
 			say(o, end, "time at each clock (MHz ms):");
 			for (uint32_t i = 0; i < OPP_COUNT; i++) {
 				uint64_t ns;
