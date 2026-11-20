@@ -3739,11 +3739,17 @@ MappleGPUAccelerator::throttleSubmit(MappleGPUVM *vm)
 	vm->throttled++;
 	uint64_t deadline;
 	clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+	vm->retain();           /* the connection may close while we sleep */
 	while (vm->seqNext - vm->seqDone >= fInflightLimit && vm->jobHead != NULL && vm->jobHead->fence != NULL) {
-		if (sleepOn(vm->jobHead->fence, deadline) != kIOReturnSuccess) {
+		MappleGPUFence *f = vm->jobHead->fence;
+		f->retain();            /* the job and its fence are freed when it finishes */
+		IOReturn r = sleepOn(f, deadline);
+		f->release();
+		if (r != kIOReturnSuccess) {
 			break;
 		}
 	}
+	vm->release();
 }
 
 IOReturn
