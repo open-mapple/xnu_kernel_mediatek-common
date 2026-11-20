@@ -15,7 +15,7 @@
  *   mfgcfg    BG3D clock gate, async/global/Q-channel setup, timestamp.
  * Operating point from boot-arg mp_gpu_freq (MHz, default 300; vendor table
  * up to 950) or "gpu freq MHz" on the USB link, VGPU raised by mp_gpu_mv
- * (default 50 mV, capped at 0.9 V); DVFS only with mp_gpu_dvfs=1. Every
+ * (default 50 mV, capped at 0.9 V); DVFS unless mp_gpu_dvfs=0. Every
  * change is checked (rails read back from the PMIC, MFGPLL and mfg_sel read
  * back, the clock counted with mp_gpu_meter=1); a failed check stops OPP
  * changes for the boot. Ceilings: Low Power Mode's and the CPU driver's LVTS one.
@@ -952,7 +952,7 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 1;
 	PE_parse_boot_argn_alias("mp_gpu_flushid", "vivagpuflushid", &flag, sizeof(flag));
 	fFlushReduce = flag != 0;
-	flag = 0;
+	flag = 1;
 	PE_parse_boot_argn_alias("mp_gpu_dvfs", "vivagpudvfs", &flag, sizeof(flag));
 	fDvfs = flag != 0;
 	flag = 0;
@@ -976,9 +976,8 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 0;
 	PE_parse_boot_argn_alias("mp_gpu_lkrails", "vivagpulkrails", &flag, sizeof(flag));
 	fLkRails = flag != 0;
-	if (fLkRails) {                 /* LK's 300 MHz at LK's 0.9 V / 1.0 V: no PMIC write anywhere below */
+	if (fLkRails) {                 /* LK's 300 MHz at LK's 0.9 V / 1.0 V: no PMIC write until DVFS's first window */
 		fOpp = fClockOpp = fDvfsFast = oppForMHz(300);
-		fDvfs = false;
 	}
 	flag = 1;
 	PE_parse_boot_argn("mp_gpu_footprint", &flag, sizeof(flag));
@@ -3636,6 +3635,10 @@ MappleGPUAccelerator::dvfsSample(void)
 			fDvfsTimer->setTimeoutMS(DVFS_WINDOW_MS);
 		}
 		return;
+	}
+	if (fLkRails) {                 /* as "gpu rails own": the table's rails from this change on, the GPU powered */
+		fLkRails = false;
+		fDvfsFast = fDvfsFastMax;
 	}
 	/* OPP indexes: 0 is the fastest; fOpp (mp_gpu_freq, "gpu freq") the slowest allowed, fDvfsFast the fastest */
 	uint32_t fast = MIN(fDvfsFast, fOpp), cur = fClockOpp, want = cur;
