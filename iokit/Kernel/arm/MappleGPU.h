@@ -288,6 +288,7 @@ public:
 	void heapRemove(MappleGPUBO *bo);
 	/* GPU memory accounting: false = over the per-process or global limit (nothing charged). */
 	bool chargeMemory(MappleGPUVM *vm, int64_t bytes);
+	int64_t processLimit(void);
 	void vmLink(MappleGPUVM *vm);
 	/*
 	 * K0g: cost of the user client calls ("gpu calls"). callDone: any thread, a call of `selector` took `abs`
