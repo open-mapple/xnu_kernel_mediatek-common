@@ -274,6 +274,8 @@ enum { kMapMali, kMapMfgcfg, kMapSpm, kMapTopck, kMapApmixed, kMapInfra };
 static MappleGPUAccelerator *gMappleGPU;
 static uint32_t oppForMHz(uint32_t mhz);
 static volatile uint32_t gMappleGPUCapMHz;        /* mapple_gpu_set_dvfs_cap (Low Power Mode, BQ27Z561Battery.cpp); 0 = none */
+static volatile uint32_t gMappleGPUThermalCapMHz; /* mapple_gpu_set_thermal_cap (the CPU driver's LVTS tick); 0 = none */
+static volatile uint32_t gMappleGPULoadPct, gMappleGPUMHz;     /* mapple_gpu_load: last window, clock (0 powered off) */
 
 static inline uint32_t rd32(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
 static inline void wr32(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; }
@@ -1590,6 +1592,7 @@ static const struct { uint32_t khz, vgpu, vsram; } gMappleOpp[] = {
 	{ 300000, 60000, 85000 },
 };
 #define OPP_COUNT       (sizeof(gMappleOpp) / sizeof(gMappleOpp[0]))
+static_assert(sizeof(gMappleOpp) / sizeof(gMappleOpp[0]) <= 64, "fOppAbs holds 64 OPPs");
 #define SEL_OF(uv)      (((uv) - 500000u + 6249u) / 6250u)      /* round up */
 #define VGPU_SEL_MAX    0x40    /* 0.9 V: MTKPwrap's ceiling, = the top OPP */
 #define VSRAM_SEL_MAX   0x50    /* 1.0 V */
@@ -1656,7 +1659,9 @@ MappleGPUAccelerator::mfgClock(uint32_t opp, char **out, char *end)
 	wr32(fTopck, CK_CFG_0_SET, CK_MFG_MFGPLL << CK_MFG_SEL_SHIFT);
 	wr32(fTopck, CK_CFG_UPDATE, CK_CFG_UPDATE_MFG);
 	IODelay(20);
+	oppAccount();
 	fClockOpp = opp;
+	gMappleGPUMHz = gMappleOpp[opp].khz / 1000;
 	say(out, end, "clock: %u MHz, mfgpll con0 0x%08x con1 0x%08x pwr 0x%08x, clk_cfg_0 0x%08x (was 0x%08x)\n",
 	    gMappleOpp[opp].khz / 1000, rd32(fApmixed, PLL_MFG_CON0), rd32(fApmixed, PLL_MFG_CON1),
 	    rd32(fApmixed, PLL_MFG_PWR_CON0), rd32(fTopck, CK_CFG_0), cfg);
@@ -1730,8 +1735,11 @@ MappleGPUAccelerator::railsTo(uint32_t tvg, uint32_t tvs)
 			vs = tvs;
 		}
 		IODelay(100);           /* 8 steps x 2 us + 52 us (gpufreq settle time), rounded up */
+		fRailSteps++;
 	}
-	return ok && vg == tvg && vs == tvs;
+	bool reached = ok && vg == tvg && vs == tvs;
+	fRailErrors += !reached;
+	return reached;
 }
 
 /*
@@ -2044,7 +2052,9 @@ MappleGPUAccelerator::powerOn(char **out, char *end)
 		return kIOReturnNotResponding;
 	}
 	IOLog("GPU: id 0x%08x cores 0x%llx l2 on\n", fGpuId, fShaderPresent);
+	oppAccount();
 	fPowered = true;
+	gMappleGPUMHz = gMappleOpp[fClockOpp].khz / 1000;
 	fastLive(true);
 	for (int i = 0; i < 3; i++) {
 		fIrq[i]->enable();
@@ -2083,7 +2093,10 @@ MappleGPUAccelerator::powerOff(char **out, char *end)
 	pollUs(20000, [&]{ return rd(GPU_SHADER_READY_LO) == 0; });
 	wr(GPU_L2_PWROFF_LO, (uint32_t)fL2Present);
 	pollUs(20000, [&]{ return rd(GPU_L2_READY_LO) == 0; });
+	oppAccount();
 	fPowered = false;
+	gMappleGPUMHz = 0;
+	gMappleGPULoadPct = 0;
 	mfgOff(out, end);
 }
 
@@ -2676,7 +2689,7 @@ MappleGPUAccelerator::jobStarted(uint32_t slot, MappleGPUJob *job, uint64_t at, 
 		fTimerArmed = true;
 		fTimer->setTimeoutMS(TIMER_MS);
 	}
-	if (fDvfs && !fDvfsArmed) {
+	if (!fDvfsArmed) {
 		fDvfsArmed = true;
 		fWindowStart = mach_absolute_time();
 		fBusyNs = 0;
@@ -2825,7 +2838,10 @@ MappleGPUAccelerator::resetGPU(const char *why)
 			fIrq[i]->disable();
 		}
 		failAll(kIOReturnOffline);
+		oppAccount();
 		fPowered = false;
+		gMappleGPUMHz = 0;
+		gMappleGPULoadPct = 0;
 		return;
 	}
 	fastLive(true);
@@ -3416,6 +3432,24 @@ MappleGPUAccelerator::jobTimer(OSObject *owner, IOTimerEventSource *src __unused
  * mp_gpu_freq. setOpp() steps the rails 50 mV at a time with jobs running (about 1 ms, gated). Idle at the floor:
  * the timer stops until the next job.
  */
+/* The lower of Low Power Mode's and the thermal ceiling (0: none). */
+static uint32_t
+capMHz(void)
+{
+	uint32_t lpm = gMappleGPUCapMHz, therm = gMappleGPUThermalCapMHz;
+	return lpm == 0 ? therm : therm == 0 ? lpm : MIN(lpm, therm);
+}
+
+void
+MappleGPUAccelerator::oppAccount(void)
+{
+	uint64_t now = mach_absolute_time();
+	if (fPowered && fOppSince != 0 && now > fOppSince && fClockOpp < OPP_COUNT) {
+		fOppAbs[fClockOpp] += now - fOppSince;
+	}
+	fOppSince = now;
+}
+
 void
 MappleGPUAccelerator::dvfsTimer(OSObject *owner, IOTimerEventSource *src __unused)
 {
@@ -3458,7 +3492,7 @@ void
 MappleGPUAccelerator::dvfsSample(void)
 {
 	fDvfsArmed = false;
-	if (!fPowered || !fDvfs) {
+	if (!fPowered) {
 		return;
 	}
 	uint64_t now = mach_absolute_time(), busy = fBusyNs, window = now - fWindowStart;
@@ -3471,10 +3505,19 @@ MappleGPUAccelerator::dvfsSample(void)
 	fWindowStart = now;
 	uint32_t pct = window ? (uint32_t)MIN(busy * 100 / window, 100ull) : 0;
 	fLoadPct = pct;
+	gMappleGPULoadPct = pct;
+	if (!fDvfs) {
+		if (pct != 0 || fRunning[0] != NULL || fRunning[1] != NULL) {
+			fDvfsArmed = true;
+			fDvfsTimer->setTimeoutMS(DVFS_WINDOW_MS);
+		}
+		return;
+	}
 	/* OPP indexes: 0 is the fastest; fOpp (mp_gpu_freq, "gpu freq") the slowest allowed, fDvfsFast the fastest */
 	uint32_t fast = MIN(fDvfsFast, fOpp), cur = fClockOpp, want = cur;
-	if (gMappleGPUCapMHz != 0) {
-		fast = MIN(MAX(fast, oppForMHz(gMappleGPUCapMHz)), fOpp);   /* Low Power Mode ceiling */
+	uint32_t cap = capMHz();
+	if (cap != 0) {
+		fast = MIN(MAX(fast, oppForMHz(cap)), fOpp);   /* Low Power Mode or thermal ceiling */
 	}
 	uint64_t msec = nowMs();
 	uint32_t waits = mapple_fb_gpu_waits;
@@ -4231,10 +4274,26 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				fDvfs = true;
 			} else if (strncmp(args, "dvfs off", 8) == 0) {
 				fDvfs = false;
+			} else if (strncmp(args, "dvfs reset", 10) == 0) {
+				bzero(fOppAbs, sizeof(fOppAbs));
+				fOppSince = mach_absolute_time();
+				fDvfsUps = fDvfsDowns = fDvfsBoosts = fRailSteps = fRailErrors = 0;
 			}
-			say(o, end, "dvfs %s: %u..%u MHz (mp_gpu_freq..mp_gpu_freqmax), now %u MHz, load %u%%, %llu up %llu down\n",
-			    fDvfs ? "on" : "off", gMappleOpp[fOpp].khz / 1000, gMappleOpp[MIN(fDvfsFast, fOpp)].khz / 1000,
-			    gMappleOpp[fClockOpp].khz / 1000, fLoadPct, fDvfsUps, fDvfsDowns);
+			oppAccount();
+			say(o, end, "dvfs %s%s: %u..%u MHz (mp_gpu_freq..mp_gpu_freqmax), caps lpm %u thermal %u MHz, now %u MHz, "
+			    "load %u%%, %llu up %llu down %llu boost, rails %llu steps %llu errors\n", fDvfs ? "on" : "off",
+			    fLkRails ? " (LK's rails)" : "", gMappleOpp[fOpp].khz / 1000, gMappleOpp[MIN(fDvfsFast, fOpp)].khz / 1000,
+			    gMappleGPUCapMHz, gMappleGPUThermalCapMHz, gMappleOpp[fClockOpp].khz / 1000, fLoadPct, fDvfsUps,
+			    fDvfsDowns, fDvfsBoosts, fRailSteps, fRailErrors);
+			say(o, end, "time at each clock (MHz ms):");
+			for (uint32_t i = 0; i < OPP_COUNT; i++) {
+				uint64_t ns;
+				absolutetime_to_nanoseconds(fOppAbs[i], &ns);
+				if (ns >= 1000000) {
+					say(o, end, " %u %llu", gMappleOpp[i].khz / 1000, ns / 1000000);
+				}
+			}
+			say(o, end, "\n");
 		} else if (strncmp(args, "lat", 3) == 0) {
 			if (strncmp(args, "lat reset", 9) == 0) {
 				latencyReset();
@@ -4263,6 +4322,16 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			say(o, end, "powered=%d\nmode=%d\ngpu_id=0x%08x\nmhz=%u\nopp_min_mhz=%u\nopp_max_mhz=%u\ndvfs=%d\n",
 			    fPowered ? 1 : 0, fMode, fGpuId, gMappleOpp[cur].khz / 1000, gMappleOpp[fOpp].khz / 1000,
 			    gMappleOpp[MIN(fDvfsFast, fOpp)].khz / 1000, fDvfs ? 1 : 0);
+			oppAccount();
+			say(o, end, "lpm_cap_mhz=%u\nthermal_cap_mhz=%u\nrail_steps=%llu\nrail_errors=%llu\n", gMappleGPUCapMHz,
+			    gMappleGPUThermalCapMHz, fRailSteps, fRailErrors);
+			for (uint32_t i = 0; i < OPP_COUNT; i++) {
+				uint64_t ns;
+				absolutetime_to_nanoseconds(fOppAbs[i], &ns);
+				if (ns >= 1000000) {
+					say(o, end, "opp_ms.%u=%llu\n", gMappleOpp[i].khz / 1000, ns / 1000000);
+				}
+			}
 			say(o, end, "load_pct=%u\ndvfs_ups=%llu\ndvfs_downs=%llu\ndvfs_boosts=%llu\njobs=%llu\nrunning=%d\n"
 			    "queued=%d\n", fLoadPct, fDvfsUps, fDvfsDowns, fDvfsBoosts, fJobs,
 			    (fRunning[0] != NULL) + (fRunning[1] != NULL), (fQueue[0] != NULL) + (fQueue[1] != NULL));
@@ -4438,6 +4507,21 @@ extern "C" void
 mapple_gpu_set_dvfs_cap(uint32_t mhz)
 {
 	gMappleGPUCapMHz = mhz;
+}
+
+/* The CPU driver's thermal tick: the GPU governor's ceiling in MHz, 0 = none. Takes effect at the next window. */
+extern "C" void
+mapple_gpu_set_thermal_cap(uint32_t mhz)
+{
+	gMappleGPUThermalCapMHz = mhz;
+}
+
+/* For the CPU governor, lock-free: the last window's busy share (DVFS_WINDOW_MS) and the GPU clock, 0 when off. */
+extern "C" void
+mapple_gpu_load(uint32_t *busy_pct, uint32_t *mhz)
+{
+	*busy_pct = gMappleGPULoadPct;
+	*mhz = gMappleGPUMHz;
 }
 
 #if DEVELOPMENT || DEBUG

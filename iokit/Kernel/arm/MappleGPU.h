@@ -436,6 +436,9 @@ private:
 	bool     fDvfsBoost;                /* 0137 mp_gpu_boost: fastest OPP while the display waits for frames */
 	uint32_t fDvfsSeenWaits;
 	uint64_t fDvfsBoosts;
+	uint64_t fOppAbs[64], fOppSince;    /* absolute time powered at each OPP since "gpu dvfs reset" */
+	uint64_t fRailSteps, fRailErrors;   /* PMIC writes stepping the rails, and refused or failed ones */
+	void oppAccount(void);
 	uint64_t fImplicitDeps, fLazyListed, fLazyBytes, fLazyNs, fLazyWaits, fLazyOverflows;
 	void cacheStats(char **out, char *end);
 public:
