@@ -982,6 +982,9 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 1;
 	PE_parse_boot_argn("mp_gpu_footprint", &flag, sizeof(flag));
 	fFootprint = flag != 0;
+	flag = 1;
+	PE_parse_boot_argn("mp_gpu_prio", &flag, sizeof(flag));
+	fCompositorFirst = flag != 0;
 	flag = JOB_TIMEOUT_MS;
 	PE_parse_boot_argn("mp_gpu_jobms", &flag, sizeof(flag));
 	fJobTimeoutMs = flag < 1000 ? 1000 : flag > 30000 ? 30000 : flag;
@@ -2674,11 +2677,31 @@ MappleGPUAccelerator::unlinkQueued(uint32_t slot, MappleGPUJob *job, MappleGPUJo
 MappleGPUJob *
 MappleGPUAccelerator::nextStartable(uint32_t slot, bool forArm)
 {
+	/*
+	 * The compositor first (mp_gpu_prio): a busy client (an animated poster's jobs run ~10 ms each) queued seconds
+	 * of work ahead of backboardd, whose frames then waited behind all of it. Its ready jobs start next instead;
+	 * the job already on the slot is not stopped.
+	 */
+	if (fCompositorFirst) {
+		MappleGPUJob *job = nextStartableOf(slot, forArm, true);
+		if (job != NULL) {
+			if (job != fQueue[slot] && !forArm) {
+				fCompositorPicks++;
+			}
+			return job;
+		}
+	}
+	return nextStartableOf(slot, forArm, false);
+}
+
+MappleGPUJob *
+MappleGPUAccelerator::nextStartableOf(uint32_t slot, bool forArm, bool compositorOnly)
+{
 	MappleGPUVM *blocked[16];
 	uint32_t n = 0;
 	MappleGPUJob *prev = NULL;
 	for (MappleGPUJob *job = fQueue[slot]; job != NULL; prev = job, job = job->next) {
-		if (vmListed(blocked, n, job->vm)) {
+		if (vmListed(blocked, n, job->vm) || (compositorOnly && strcmp(job->vm->proc, "backboardd") != 0)) {
 			continue;
 		}
 		bool ok = true;
@@ -4495,6 +4518,7 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    "mem_wired_mib=%llu\nmem_wire_limit_mib=%llu\nbusy_ns=%llu\nvgpu_mv=%u\nvsram_mv=%u\n", fMemory >> 10,
 			    fMemPeak >> 10, fMemLimit >> 20, processLimit() >> 20, fMemRefused, ptoa_64(vm_page_wire_count) >> 20,
 			    (uint64_t)vm_global_user_wire_limit >> 20, bns, UV(tvg) / 1000, UV(tvs) / 1000);
+			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\n", fCompositorFirst, fCompositorPicks);
 			for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
 				bool seen = false;
 				for (MappleGPUVM *w = fVMs; w != v; w = w->nextVM) {

@@ -340,6 +340,7 @@ private:
 	void discardJob(MappleGPUJob *job, IOReturn error);
 	void unlinkQueued(uint32_t slot, MappleGPUJob *job, MappleGPUJob *prev);
 	MappleGPUJob *nextStartable(uint32_t slot, bool forArm);
+	MappleGPUJob *nextStartableOf(uint32_t slot, bool forArm, bool compositorOnly);
 	void kick(void);
 	void startJob(uint32_t slot, MappleGPUJob *job);
 	void jsWrite(uint32_t slot, MappleGPUJob *job, uint32_t config);
@@ -455,6 +456,8 @@ private:
 public:
 	int cacheMode(void) const { return fCacheMode; }
 	bool        fFootprint;         /* mp_gpu_footprint: GPU memory in its process's phys_footprint (1 default) */
+	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (1 default) */
+	uint64_t    fCompositorPicks;   /* times a backboardd job started ahead of an earlier job of another process */
 	uint64_t    fJobTimeoutMs;      /* mp_gpu_jobms: a job's time before its hard stop (3000 default) */
 	bool        fRecoverIrq;        /* mp_gpu_lostirq: interrupts that never came handled from the job timer */
 	uint32_t    fPrevJobStat, fPrevMmuStat;
