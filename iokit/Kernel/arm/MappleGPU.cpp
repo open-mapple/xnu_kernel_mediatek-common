@@ -13,9 +13,12 @@
  *   MTCMOS    SPM MFG0..MFG3 (PWR_CON 0x308 + 4n, status bit 2 + n), MFG1
  *             with the infracfg_ao bus protection;
  *   mfgcfg    BG3D clock gate, async/global/Q-channel setup, timestamp.
- * One operating point, chosen by boot-arg mp_gpu_freq (MHz, default 300;
- * vendor table up to 950) or "gpu freq MHz" on the USB link, VGPU raised by
- * mp_gpu_mv (default 50 mV, capped at 0.9 V); no DVFS yet.
+ * Operating point from boot-arg mp_gpu_freq (MHz, default 300; vendor table
+ * up to 950) or "gpu freq MHz" on the USB link, VGPU raised by mp_gpu_mv
+ * (default 50 mV, capped at 0.9 V); DVFS only with mp_gpu_dvfs=1. Every
+ * change is checked (rails read back from the PMIC, MFGPLL and mfg_sel read
+ * back, the clock counted with mp_gpu_meter=1); a failed check stops OPP
+ * changes for the boot. Ceilings: Low Power Mode's and the CPU driver's LVTS one.
  *
  * Mali (job-manager Valhall), written from the register map of the
  * architecture; behaviour as Panfrost expects it from Linux:
@@ -48,6 +51,8 @@
 
 extern "C" void mt6781_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals);  /* 0183 */
 extern "C" void mt6781_cpufreq_gpu_activity(void);    /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
+extern "C" unsigned mt6781_fmeter_mhz(int ckgen, unsigned id);   /* osfmk/arm64/mt6781_cpufreq.c: the frequency meter */
+#define FMETER_CKGEN_MFG        3       /* hf_fmfg_ck, the mfg_sel output (Linux clkdbg-mt6781) */
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -940,9 +945,12 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 1;
 	PE_parse_boot_argn_alias("mp_gpu_flushid", "vivagpuflushid", &flag, sizeof(flag));
 	fFlushReduce = flag != 0;
-	flag = 1;
+	flag = 0;
 	PE_parse_boot_argn_alias("mp_gpu_dvfs", "vivagpudvfs", &flag, sizeof(flag));
 	fDvfs = flag != 0;
+	flag = 0;
+	PE_parse_boot_argn("mp_gpu_meter", &flag, sizeof(flag));
+	fMeter = flag != 0;
 	flag = 1;
 	PE_parse_boot_argn_alias("mp_gpu_boost", "vivagpuboost", &flag, sizeof(flag));
 	fDvfsBoost = flag != 0;
@@ -1746,11 +1754,51 @@ MappleGPUAccelerator::railsTo(uint32_t tvg, uint32_t tvs)
  * Gated: switch the running GPU to another OPP (raising: voltage then clock; lowering: clock then voltage).
  * Jobs keep running; while the PLL relocks the GPU runs from mainpll_d5 (218 MHz).
  */
+/* The clock just set: MFGPLL CON1 as written, mfg_sel on the PLL, and (mp_gpu_meter=1) the meter within 3 %. */
+const char *
+MappleGPUAccelerator::clockCheck(uint32_t opp)
+{
+	uint32_t want = mfgpllCon1(gMappleOpp[opp].khz), con1 = rd32(fApmixed, PLL_MFG_CON1);
+	if ((con1 & 0x7fffffffu) != (want & 0x7fffffffu)) {
+		return "MFGPLL setting did not read back";
+	}
+	if (((rd32(fTopck, CK_CFG_0) & CK_MFG_SEL_MASK) >> CK_MFG_SEL_SHIFT) != CK_MFG_MFGPLL) {
+		return "mfg_sel not on MFGPLL";
+	}
+	if (fMeter) {
+		uint32_t mhz = gMappleOpp[opp].khz / 1000;
+		fMeterMhz = mt6781_fmeter_mhz(1, FMETER_CKGEN_MFG);
+		if (fMeterMhz * 100 < mhz * 97 || fMeterMhz * 100 > mhz * 103) {
+			return "mfg clock not at its frequency (meter)";
+		}
+	}
+	return NULL;
+}
+
+/* A check failed: no more OPP changes this boot; the rails stay where they are (never below the clock's need). */
+void
+MappleGPUAccelerator::dvfsStop(const char *why, char **out, char *end)
+{
+	uint32_t vgEn, vg, vsEn, vs;
+	railsRead(&vgEn, &vg, &vsEn, &vs);
+	fDvfsStopped = true;
+	fDvfs = false;
+	fDvfsWhy = why;
+	IOLog("GPU: %s: DVFS stopped (clock %u MHz, con1 0x%08x, meter %u MHz, vgpu %s %u uV, vsram_gpu %s %u uV)\n", why,
+	    gMappleOpp[fClockOpp].khz / 1000, rd32(fApmixed, PLL_MFG_CON1), fMeterMhz, vgEn ? "on" : "off", UV(vg),
+	    vsEn ? "on" : "off", UV(vs));
+	say(out, end, "%s: DVFS stopped\n", why);
+}
+
 IOReturn
 MappleGPUAccelerator::setOpp(uint32_t opp, char **out, char *end)
 {
 	if (opp >= OPP_COUNT) {
 		return kIOReturnBadArgument;
+	}
+	if (fDvfsStopped) {
+		say(out, end, "OPP changes stopped: %s\n", fDvfsWhy);
+		return kIOReturnError;
 	}
 	fOpp = opp;
 	if (!fPowered) {
@@ -1758,23 +1806,35 @@ MappleGPUAccelerator::setOpp(uint32_t opp, char **out, char *end)
 		return kIOReturnSuccess;
 	}
 	uint32_t tvg, tvs, vgEn, vg, vsEn, vs;
+	const char *why;
 	oppSels(opp, &tvg, &tvs);
 	bool up = gMappleOpp[opp].khz > gMappleOpp[fClockOpp].khz;
 	if (!up) {
-		mfgClock(opp, out, end);
-	}
-	bool ok = railsTo(tvg, tvs);
-	if (up) {
-		if (ok) {
-			mfgClock(opp, out, end);
-		} else {
-			say(out, end, "rails did not reach the OPP: clock left at %u MHz\n", gMappleOpp[fClockOpp].khz / 1000);
+		mfgClock(opp, out, end);        /* lowering: clock first, then the rails */
+		if ((why = clockCheck(opp)) != NULL) {
+			dvfsStop(why, out, end);
+			return kIOReturnError;
 		}
 	}
+	bool ok = railsTo(tvg, tvs);
 	railsRead(&vgEn, &vg, &vsEn, &vs);
+	if (!ok || !vgEn || !vsEn || (!fLkRails && (vg != tvg || vs != tvs))) {
+		dvfsStop(ok ? "rails did not read back at the OPP" : "rails did not reach the OPP", out, end);
+		return kIOReturnError;
+	}
+	if (up) {
+		mfgClock(opp, out, end);        /* raising: rails first, then the clock */
+		if ((why = clockCheck(opp)) != NULL) {
+			dvfsStop(why, out, end);
+			return kIOReturnError;
+		}
+	}
 	say(out, end, "OPP %u MHz: vgpu %u uV, vsram_gpu %u uV%s\n", gMappleOpp[fClockOpp].khz / 1000, UV(vg), UV(vs),
-	    ok ? "" : " (PMIC write refused or failed)");
-	return ok ? kIOReturnSuccess : kIOReturnError;
+	    fMeter ? "" : " (meter off)");
+	if (fMeter) {
+		say(out, end, "meter: mfg clock %u MHz\n", fMeterMhz);
+	}
+	return kIOReturnSuccess;
 }
 
 bool
@@ -3506,7 +3566,7 @@ MappleGPUAccelerator::dvfsSample(void)
 	uint32_t pct = window ? (uint32_t)MIN(busy * 100 / window, 100ull) : 0;
 	fLoadPct = pct;
 	gMappleGPULoadPct = pct;
-	if (!fDvfs) {
+	if (!fDvfs || fDvfsStopped) {
 		if (pct != 0 || fRunning[0] != NULL || fRunning[1] != NULL) {
 			fDvfsArmed = true;
 			fDvfsTimer->setTimeoutMS(DVFS_WINDOW_MS);
@@ -4269,8 +4329,11 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				}
 				say(o, end, "\n");
 			}
+		} else if (strncmp(args, "rails own", 9) == 0) {
+			fLkRails = false;       /* the next gpu freq writes VGPU/VSRAM_GPU to the table's values */
+			say(o, end, "rails: ours from the next OPP change (now LK's, %s)\n", fDvfsStopped ? fDvfsWhy : "DVFS ready");
 		} else if (strncmp(args, "dvfs", 4) == 0) {
-			if (strncmp(args, "dvfs on", 7) == 0) {
+			if (strncmp(args, "dvfs on", 7) == 0 && !fDvfsStopped && !fLkRails) {
 				fDvfs = true;
 			} else if (strncmp(args, "dvfs off", 8) == 0) {
 				fDvfs = false;
@@ -4428,8 +4491,15 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    "%s\n", fDvfs ? "on" : "off", gMappleOpp[fOpp].khz / 1000, gMappleOpp[MIN(fDvfsFast, fOpp)].khz / 1000,
 			    fLoadPct, fDvfsUps, fDvfsDowns, fDvfsBoosts, fDvfsBoost ? "" : ", mp_gpu_boost=0",
 			    fFlushReduce ? "on" : "off");
+			{
+				uint32_t vgEn, vg, vsEn, vs;
+				railsRead(&vgEn, &vg, &vsEn, &vs);
+				say(o, end, "rails %s: vgpu %u uV, vsram_gpu %u uV; clock %u MHz; meter %s %u MHz; thermal cap %u MHz%s%s\n",
+				    fLkRails ? "LK's" : "ours", UV(vg), UV(vs), gMappleOpp[fClockOpp].khz / 1000, fMeter ? "on" : "off",
+				    fMeterMhz, gMappleGPUThermalCapMHz, fDvfsStopped ? "; STOPPED: " : "", fDvfsStopped ? fDvfsWhy : "");
+			}
 			latencyStats(o, end);   /* per-call costs: "gpu calls" (the reply holds 4000 bytes) */
-			say(o, end, "usage: gpu [status|mfg|on|off|regs|freq [MHz]|dvfs [on|off]|lat [reset]|calls [reset]|clocks|"
+			say(o, end, "usage: gpu [status|mfg|on|off|regs|freq [MHz]|rails own|dvfs [on|off]|lat [reset]|calls [reset]|clocks|"
 			    "fastkick [on|off]|selftest [fault]|probe|publish]\n");
 		}
 		return kIOReturnSuccess;

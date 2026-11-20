@@ -306,6 +306,8 @@ private:
 	bool mtcmosOn(uint32_t idx, char **out, char *end);
 	bool mtcmosOff(uint32_t idx, char **out, char *end);
 	void mfgClock(uint32_t opp, char **out, char *end);
+	const char *clockCheck(uint32_t opp);
+	void dvfsStop(const char *why, char **out, char *end);
 	void oppSels(uint32_t opp, uint32_t *vgpuSel, uint32_t *vsramSel);
 	void railsRead(uint32_t *vgEn, uint32_t *vg, uint32_t *vsEn, uint32_t *vs);
 	bool railsTo(uint32_t vgpuSel, uint32_t vsramSel);
@@ -427,8 +429,12 @@ private:
 	bool     fLazy, fWC;
 	/* flush reduction (mp_gpu_flushid, 1 default): JS_FLUSH_ID_NEXT = GPU_LATEST_FLUSH at submit */
 	bool     fFlushReduce;
-	/* DVFS governor (mp_gpu_dvfs, 1 default; fOpp is the floor, fDvfsFast from mp_gpu_freqmax) */
+	/* DVFS governor (mp_gpu_dvfs, 0 default; fOpp is the floor, fDvfsFast from mp_gpu_freqmax) */
 	bool     fDvfs, fDvfsArmed;
+	bool     fDvfsStopped;              /* an OPP change failed a check: no more changes this boot */
+	const char *fDvfsWhy;
+	bool     fMeter;                    /* mp_gpu_meter: each clock change counted by the SoC's frequency meter */
+	uint32_t fMeterMhz;                 /* its last count of the mfg clock */
 	bool     fLkRails;                  /* mp_gpu_lkrails: VGPU/VSRAM_GPU stay where LK left them; 300 MHz, no DVFS */
 	uint32_t fDvfsFast, fLoadPct;
 	uint64_t fBusyStart, fBusyNs, fWindowStart, fDvfsUpMs, fDvfsUps, fDvfsDowns;

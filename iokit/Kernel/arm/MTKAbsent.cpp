@@ -25,6 +25,7 @@ void mt6631_wifi_reserve(void);
 void mt6781_cpufreq_start(void);
 void mt6781_cpufreq_ui_activity(void);
 void mt6781_cpufreq_gpu_activity(void);
+unsigned mt6781_fmeter_mhz(int, unsigned);
 void mtk_audio_start(void);
 void mtk_scp_start(void);
 void mtk_cam_start(void);
@@ -99,6 +100,11 @@ mt6781_cpufreq_ui_activity(void)
 WEAK void
 mt6781_cpufreq_gpu_activity(void)
 {
+}
+WEAK unsigned
+mt6781_fmeter_mhz(int, unsigned)
+{
+	return 0;
 }
 WEAK void
 mtk_audio_start(void)
