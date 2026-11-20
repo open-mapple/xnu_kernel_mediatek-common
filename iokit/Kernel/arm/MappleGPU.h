@@ -126,6 +126,8 @@ public:
 	int        pid;
 	char       proc[20];
 	int64_t    bytes;               /* GPU memory charged: BOs, heap chunks, page tables */
+	uint64_t   gpuAbs;              /* time its jobs spent on the hardware (mach absolute units) */
+	uint64_t   jobsDone;
 	int64_t    imported;            /* IOSurface / user memory mapped (not charged) */
 	/* pages prepared (wired) for the GPU and completed again: the process's own memory (importUser: no-copy buffers),
 	 * and IOSurfaces (their memory is wired by the surface already; prepare/complete only count) */

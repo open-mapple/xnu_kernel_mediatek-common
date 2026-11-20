@@ -2810,6 +2810,10 @@ MappleGPUAccelerator::completeJob(uint32_t slot, IOReturn error, uint32_t status
 		fExecN++;
 		fExecSum += at - job->startAt;
 	}
+	if (at > job->startAt) {
+		job->vm->gpuAbs += at - job->startAt;
+	}
+	job->vm->jobsDone++;
 	stateUpdate(at);
 	if (error != kIOReturnSuccess) {
 		fJobFaults++;
@@ -4501,15 +4505,19 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				}
 				int64_t bytes = 0, imported = 0;
 				uint32_t bos = 0;
+				uint64_t gpuAbs = 0, jobsDone = 0;
 				for (MappleGPUVM *w = v; w != NULL; w = w->nextVM) {
 					if (w->pid == v->pid) {
 						bytes += w->bytes;
 						imported += w->imported;
 						bos += w->bos;
+						gpuAbs += w->gpuAbs;
+						jobsDone += w->jobsDone;
 					}
 				}
-				say(o, end, "proc.%d.name=%s\nproc.%d.kib=%lld\nproc.%d.bos=%u\nproc.%d.imported_kib=%lld\n", v->pid,
-				    v->proc, v->pid, bytes >> 10, v->pid, bos, v->pid, imported >> 10);
+				say(o, end, "proc.%d.name=%s\nproc.%d.kib=%lld\nproc.%d.bos=%u\nproc.%d.imported_kib=%lld\n"
+				    "proc.%d.jobs=%llu\nproc.%d.gpu_ms=%llu\n", v->pid, v->proc, v->pid, bytes >> 10, v->pid, bos, v->pid,
+				    imported >> 10, v->pid, jobsDone, v->pid, absUs(gpuAbs) / 1000);
 			}
 		} else if (strncmp(args, "fastkick", 8) == 0) {
 			if (strncmp(args, "fastkick on", 11) == 0) {
