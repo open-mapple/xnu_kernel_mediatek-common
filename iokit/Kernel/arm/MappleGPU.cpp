@@ -53,6 +53,7 @@ extern "C" void mt6781_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *
 extern "C" void mt6781_cpufreq_gpu_activity(void);    /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
 extern "C" unsigned mt6781_fmeter_mhz(int ckgen, unsigned id);   /* osfmk/arm64/mt6781_cpufreq.c: the frequency meter */
 #define FMETER_CKGEN_MFG        3       /* hf_fmfg_ck, the mfg_sel output (Linux clkdbg-mt6781) */
+#define FMETER_ABIST_MFGPLL     26      /* AD_MFGPLL_CK, after its post divider */
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -4329,6 +4330,15 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				}
 				say(o, end, "\n");
 			}
+		} else if (strncmp(args, "meter", 5) == 0) {
+			if (strncmp(args, "meter on", 8) == 0) {
+				fMeter = true;
+			} else if (strncmp(args, "meter off", 9) == 0) {
+				fMeter = false;
+			}
+			say(o, end, "meter %s: mfg clock (CKGEN 3) %u MHz, MFGPLL (ABIST 26) %u MHz, clock set %u MHz\n",
+			    fMeter ? "checks each change" : "off", mt6781_fmeter_mhz(1, FMETER_CKGEN_MFG),
+			    mt6781_fmeter_mhz(0, FMETER_ABIST_MFGPLL), gMappleOpp[fClockOpp].khz / 1000);
 		} else if (strncmp(args, "rails own", 9) == 0) {
 			fLkRails = false;       /* the next gpu freq writes VGPU/VSRAM_GPU to the table's values */
 			say(o, end, "rails: ours from the next OPP change (now LK's, %s)\n", fDvfsStopped ? fDvfsWhy : "DVFS ready");
@@ -4499,7 +4509,7 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				    fMeterMhz, gMappleGPUThermalCapMHz, fDvfsStopped ? "; STOPPED: " : "", fDvfsStopped ? fDvfsWhy : "");
 			}
 			latencyStats(o, end);   /* per-call costs: "gpu calls" (the reply holds 4000 bytes) */
-			say(o, end, "usage: gpu [status|mfg|on|off|regs|freq [MHz]|rails own|dvfs [on|off]|lat [reset]|calls [reset]|clocks|"
+			say(o, end, "usage: gpu [status|mfg|on|off|regs|freq [MHz]|rails own|meter [on|off]|dvfs [on|off]|lat [reset]|calls [reset]|clocks|"
 			    "fastkick [on|off]|selftest [fault]|probe|publish]\n");
 		}
 		return kIOReturnSuccess;
