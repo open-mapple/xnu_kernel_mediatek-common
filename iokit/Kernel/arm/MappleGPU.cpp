@@ -464,6 +464,7 @@ struct MappleGPUJob {
 	uint32_t      flushId;  /* GPU_LATEST_FLUSH at submit (flush reduction) */
 	uint64_t      submitAt, startAt;        /* mach_absolute_time (latency accounting) */
 	uint64_t      seq;      /* K0h: number in its connection */
+	bool          inUse;    /* its surfaces were counted in use (mp_gpu_inuse) */
 	MappleGPUJob   *vmPrev, *vmNext;          /* the connection's unfinished jobs, in seq order */
 };
 
@@ -988,6 +989,9 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 0;
 	PE_parse_boot_argn("mp_gpu_inflight", &flag, sizeof(flag));
 	fInflightLimit = flag < 0 ? 0 : (uint32_t)flag;
+	flag = 0;
+	PE_parse_boot_argn("mp_gpu_inuse", &flag, sizeof(flag));
+	fSurfaceInUse = flag != 0;
 	flag = JOB_TIMEOUT_MS;
 	PE_parse_boot_argn("mp_gpu_jobms", &flag, sizeof(flag));
 	fJobTimeoutMs = flag < 1000 ? 1000 : flag > 30000 ? 30000 : flag;
@@ -2480,6 +2484,10 @@ MappleGPUAccelerator::submit(MappleGPUVM *vm, uint64_t jc, uint32_t requirements
 			}
 		}
 	}
+	if (fSurfaceInUse && bos != NULL) {
+		surfacesInUse(bos, 1);
+		job->inUse = true;
+	}
 	job->fence = fence;
 	fence->retain();
 	if (deps != NULL && fence->deps != deps) {
@@ -2906,6 +2914,9 @@ MappleGPUAccelerator::completeJob(uint32_t slot, IOReturn error, uint32_t status
 	}
 	vm->seqUpdate();                /* K0h: before the fence, so the page never lags what a wait already said */
 	signalFence(job->fence, error, at);     /* K0g: wakes only the threads waiting for this job (and the generic ones) */
+	if (job->inUse) {
+		surfacesInUse(job->bos, -1);
+	}
 	OSSafeReleaseNULL(job->deps);
 	OSSafeReleaseNULL(job->bos);
 	OSSafeReleaseNULL(job->fence);
@@ -4129,6 +4140,22 @@ MappleGPUAccelerator::boWaitFence(MappleGPUBO *bo)
 	return f;
 }
 
+/*
+ * mp_gpu_inuse: a surface counts as in use (IOSurfaceIsInUse) while a job using it is unfinished, as on Apple's
+ * GPUs, so CoreAnimation waits for or replaces a busy buffer instead of queueing more work into it.
+ */
+void
+MappleGPUAccelerator::surfacesInUse(OSArray *bos, int delta)
+{
+	for (unsigned int i = 0; i < bos->getCount(); i++) {
+		MappleGPUBO *bo = (MappleGPUBO *)bos->getObject(i);
+		if (bo->kind == kMappleBOSurface && bo->surface != NULL) {
+			mapple_surface_gpu_use(bo->surface, delta);
+			OSAddAtomic(delta, &fSurfacesInUse);
+		}
+	}
+}
+
 /* Gated: a queued job that will never run (its connection closed): out of its connection's list, fence signalled. */
 void
 MappleGPUAccelerator::discardJob(MappleGPUJob *job, IOReturn error)
@@ -4147,6 +4174,9 @@ MappleGPUAccelerator::discardJob(MappleGPUJob *job, IOReturn error)
 	vm->seqUpdate();
 	fK0jEpoch++;
 	signalFence(job->fence, error, mach_absolute_time());
+	if (job->inUse) {
+		surfacesInUse(job->bos, -1);
+	}
 	OSSafeReleaseNULL(job->deps);
 	OSSafeReleaseNULL(job->bos);
 	OSSafeReleaseNULL(job->fence);
@@ -4555,8 +4585,9 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    "mem_wired_mib=%llu\nmem_wire_limit_mib=%llu\nbusy_ns=%llu\nvgpu_mv=%u\nvsram_mv=%u\n", fMemory >> 10,
 			    fMemPeak >> 10, fMemLimit >> 20, processLimit() >> 20, fMemRefused, ptoa_64(vm_page_wire_count) >> 20,
 			    (uint64_t)vm_global_user_wire_limit >> 20, bns, UV(tvg) / 1000, UV(tvs) / 1000);
-			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\ninflight_limit=%u\n", fCompositorFirst,
-			    fCompositorPicks, fInflightLimit);
+			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\ninflight_limit=%u\nsurface_inuse=%d\n"
+			    "surfaces_in_use=%d\n", fCompositorFirst, fCompositorPicks, fInflightLimit, fSurfaceInUse,
+			    fSurfacesInUse);
 			for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
 				bool seen = false;
 				for (MappleGPUVM *w = fVMs; w != v; w = w->nextVM) {

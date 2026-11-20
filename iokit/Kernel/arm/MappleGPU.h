@@ -340,6 +340,7 @@ private:
 	void collectWait(MappleGPUFence *f, MappleGPUVM *vm, OSArray *out, uint32_t depth);
 	void addImplicitDepFor(OSArray *deps, MappleGPUFence *f, MappleGPUFence *self, MappleGPUVM *vm);
 	void discardJob(MappleGPUJob *job, IOReturn error);
+	void surfacesInUse(OSArray *bos, int delta);
 	void unlinkQueued(uint32_t slot, MappleGPUJob *job, MappleGPUJob *prev);
 	MappleGPUJob *nextStartable(uint32_t slot, bool forArm);
 	void throttleSubmit(MappleGPUVM *vm);
@@ -462,6 +463,8 @@ public:
 	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (1 default) */
 	uint64_t    fCompositorPicks;   /* times a backboardd job started ahead of an earlier job of another process */
 	uint32_t    fInflightLimit;     /* mp_gpu_inflight: unfinished jobs a process (not backboardd) may have; 0 off */
+	bool        fSurfaceInUse;      /* mp_gpu_inuse: surfaces of unfinished jobs read as in use (0 default) */
+	volatile SInt32 fSurfacesInUse;  /* surface uses held by unfinished jobs now */
 	uint64_t    fJobTimeoutMs;      /* mp_gpu_jobms: a job's time before its hard stop (3000 default) */
 	bool        fRecoverIrq;        /* mp_gpu_lostirq: interrupts that never came handled from the job timer */
 	uint32_t    fPrevJobStat, fPrevMmuStat;
