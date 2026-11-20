@@ -985,6 +985,9 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 1;
 	PE_parse_boot_argn("mp_gpu_prio", &flag, sizeof(flag));
 	fCompositorFirst = flag != 0;
+	flag = 0;
+	PE_parse_boot_argn("mp_gpu_inflight", &flag, sizeof(flag));
+	fInflightLimit = flag < 0 ? 0 : (uint32_t)flag;
 	flag = JOB_TIMEOUT_MS;
 	PE_parse_boot_argn("mp_gpu_jobms", &flag, sizeof(flag));
 	fJobTimeoutMs = flag < 1000 ? 1000 : flag > 30000 ? 30000 : flag;
@@ -2785,6 +2788,11 @@ MappleGPUAccelerator::jobStarted(uint32_t slot, MappleGPUJob *job, uint64_t at, 
 	}
 	fRunning[slot] = job;
 	fStopDeadline[slot] = 0;
+	if (at > job->submitAt) {
+		job->vm->queueAbs += at - job->submitAt;
+		job->vm->queueMaxAbs = MAX(job->vm->queueMaxAbs, at - job->submitAt);
+	}
+	job->vm->jobsStarted++;
 	job->startMs = nowMs();
 	job->startAt = at;
 	fJobs++;
@@ -3715,6 +3723,29 @@ sleepResult(int r)
 	return r == THREAD_TIMED_OUT ? kIOReturnTimeout : r == THREAD_INTERRUPTED ? kIOReturnAborted : kIOReturnSuccess;
 }
 
+/*
+ * Gated, before a submit (mp_gpu_inflight=N): a process other than backboardd waits while it has N unfinished jobs.
+ * One that submits faster than the GPU finishes (an animated poster at 99 % load) otherwise queued seconds of work,
+ * and every backboardd frame that samples its surface waited for all of it. At most 1 s per submit.
+ */
+void
+MappleGPUAccelerator::throttleSubmit(MappleGPUVM *vm)
+{
+	uint64_t unfinished = vm->seqNext - vm->seqDone;
+	vm->unfinishedMax = MAX(vm->unfinishedMax, unfinished + 1);
+	if (fInflightLimit == 0 || strcmp(vm->proc, "backboardd") == 0 || unfinished < fInflightLimit) {
+		return;
+	}
+	vm->throttled++;
+	uint64_t deadline;
+	clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+	while (vm->seqNext - vm->seqDone >= fInflightLimit && vm->jobHead != NULL && vm->jobHead->fence != NULL) {
+		if (sleepOn(vm->jobHead->fence, deadline) != kIOReturnSuccess) {
+			break;
+		}
+	}
+}
+
 IOReturn
 MappleGPUAccelerator::sleepOn(MappleGPUFence *fence, uint64_t deadline)
 {
@@ -4518,7 +4549,8 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    "mem_wired_mib=%llu\nmem_wire_limit_mib=%llu\nbusy_ns=%llu\nvgpu_mv=%u\nvsram_mv=%u\n", fMemory >> 10,
 			    fMemPeak >> 10, fMemLimit >> 20, processLimit() >> 20, fMemRefused, ptoa_64(vm_page_wire_count) >> 20,
 			    (uint64_t)vm_global_user_wire_limit >> 20, bns, UV(tvg) / 1000, UV(tvs) / 1000);
-			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\n", fCompositorFirst, fCompositorPicks);
+			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\ninflight_limit=%u\n", fCompositorFirst,
+			    fCompositorPicks, fInflightLimit);
 			for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
 				bool seen = false;
 				for (MappleGPUVM *w = fVMs; w != v; w = w->nextVM) {
@@ -4542,6 +4574,19 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				say(o, end, "proc.%d.name=%s\nproc.%d.kib=%lld\nproc.%d.bos=%u\nproc.%d.imported_kib=%lld\n"
 				    "proc.%d.jobs=%llu\nproc.%d.gpu_ms=%llu\n", v->pid, v->proc, v->pid, bytes >> 10, v->pid, bos, v->pid,
 				    imported >> 10, v->pid, jobsDone, v->pid, absUs(gpuAbs) / 1000);
+				uint64_t qAbs = 0, qMax = 0, started = 0, unfMax = 0, thr = 0;
+				for (MappleGPUVM *w = v; w != NULL; w = w->nextVM) {
+					if (w->pid == v->pid) {
+						qAbs += w->queueAbs;
+						qMax = MAX(qMax, w->queueMaxAbs);
+						started += w->jobsStarted;
+						unfMax = MAX(unfMax, w->unfinishedMax);
+						thr += w->throttled;
+					}
+				}
+				say(o, end, "proc.%d.queue_avg_us=%llu\nproc.%d.queue_max_ms=%llu\nproc.%d.unfinished_max=%llu\n"
+				    "proc.%d.throttled=%llu\n", v->pid, started ? absUs(qAbs / started) : 0, v->pid, absUs(qMax) / 1000,
+				    v->pid, unfMax, v->pid, thr);
 			}
 		} else if (strncmp(args, "fastkick", 8) == 0) {
 			if (strncmp(args, "fastkick on", 11) == 0) {

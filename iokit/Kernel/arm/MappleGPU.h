@@ -128,6 +128,8 @@ public:
 	int64_t    bytes;               /* GPU memory charged: BOs, heap chunks, page tables */
 	uint64_t   gpuAbs;              /* time its jobs spent on the hardware (mach absolute units) */
 	uint64_t   jobsDone;
+	uint64_t   queueAbs, queueMaxAbs;   /* submit -> start, summed and the longest */
+	uint64_t   jobsStarted, unfinishedMax, throttled;
 	int64_t    imported;            /* IOSurface / user memory mapped (not charged) */
 	/* pages prepared (wired) for the GPU and completed again: the process's own memory (importUser: no-copy buffers),
 	 * and IOSurfaces (their memory is wired by the surface already; prepare/complete only count) */
@@ -340,6 +342,7 @@ private:
 	void discardJob(MappleGPUJob *job, IOReturn error);
 	void unlinkQueued(uint32_t slot, MappleGPUJob *job, MappleGPUJob *prev);
 	MappleGPUJob *nextStartable(uint32_t slot, bool forArm);
+	void throttleSubmit(MappleGPUVM *vm);
 	MappleGPUJob *nextStartableOf(uint32_t slot, bool forArm, bool compositorOnly);
 	void kick(void);
 	void startJob(uint32_t slot, MappleGPUJob *job);
@@ -458,6 +461,7 @@ public:
 	bool        fFootprint;         /* mp_gpu_footprint: GPU memory in its process's phys_footprint (1 default) */
 	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (1 default) */
 	uint64_t    fCompositorPicks;   /* times a backboardd job started ahead of an earlier job of another process */
+	uint32_t    fInflightLimit;     /* mp_gpu_inflight: unfinished jobs a process (not backboardd) may have; 0 off */
 	uint64_t    fJobTimeoutMs;      /* mp_gpu_jobms: a job's time before its hard stop (3000 default) */
 	bool        fRecoverIrq;        /* mp_gpu_lostirq: interrupts that never came handled from the job timer */
 	uint32_t    fPrevJobStat, fPrevMmuStat;

@@ -630,6 +630,10 @@ MappleGPUUserClient::submitGated(struct vgpu_submit *a, const uint32_t *syncs, c
 	if (a->out_sync != 0 && !syncobjValid(a->out_sync)) {
 		return kIOReturnNotFound;
 	}
+	fGPU->throttleSubmit(fVM);
+	if (fVM == NULL) {
+		return kIOReturnNotOpen;       /* closed while it waited */
+	}
 	OSArray *deps = OSArray::withCapacity(a->in_sync_count ? a->in_sync_count : 1);
 	OSArray *bos = OSArray::withCapacity(a->bo_handle_count ? a->bo_handle_count : 1);
 	MappleGPUFence *fence = MappleGPUFence::create(false);
