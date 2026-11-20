@@ -77,6 +77,11 @@ MTKKeypad::getWorkLoop(void) const
 bool
 MTKKeypad::start(IOService *provider)
 {
+	uint32_t keys = 0;
+	if (!PE_parse_boot_argn("mp_keys", &keys, sizeof(keys)) || keys == 0) {
+		IOLog("KP: off (mp_keys=1 turns it on)\n");
+		return false;
+	}
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fWorkLoop == NULL || !IOHIDEventService::start(provider)) {
 		return false;

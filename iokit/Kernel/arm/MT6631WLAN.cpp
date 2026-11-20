@@ -98,10 +98,10 @@ setNumber(IOService *s, const char *key, uint32_t v)
 bool
 MT6631WLAN::start(IOService *provider)
 {
-	uint32_t enable = 1;
+	uint32_t enable = 0;
 	PE_parse_boot_argn_alias("mp_wlan", "vivawlan", &enable, sizeof(enable));
 	if (enable == 0) {
-		IOLog("WLAN: off (mp_wlan=0)\n");
+		IOLog("WLAN: off (mp_wlan=1 turns it on)\n");
 		return false;
 	}
 	/*
@@ -189,7 +189,9 @@ OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 bool
 IONetworkStack::start(IOService *provider)
 {
-	if (!IOService::start(provider)) {
+	uint32_t enable = 0;
+	PE_parse_boot_argn_alias("mp_wlan", "vivawlan", &enable, sizeof(enable));
+	if (enable == 0 || !IOService::start(provider)) {
 		return false;
 	}
 	setProperty("IOUserClientClass", "IONetworkStackUserClient");

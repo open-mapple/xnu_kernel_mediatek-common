@@ -63,6 +63,11 @@ MT6358Keys::getWorkLoop(void) const
 bool
 MT6358Keys::start(IOService *provider)
 {
+	uint32_t keys = 0;
+	if (!PE_parse_boot_argn("mp_keys", &keys, sizeof(keys)) || keys == 0) {
+		IOLog("PMIC KEYS: off (mp_keys=1 turns them on)\n");
+		return false;
+	}
 	fPMIC = OSDynamicCast(MT6358PMIC, provider->getProvider());
 	if (fPMIC == NULL || !IOHIDEventService::start(provider)) {
 		IOLog("PMIC KEYS: no PMIC\n");

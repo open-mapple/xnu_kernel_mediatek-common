@@ -1,6 +1,6 @@
 /*
- * Built-in iOS battery service: the MT6358 fuel gauge (mp_gauge=1) polled every 30 seconds, or a static 100%, AC,
- * not charging.
+ * Built-in iOS battery service (boot-arg mp_powersrc=1): the MT6358 fuel gauge (mp_gauge=1) polled every 30 seconds,
+ * or a static 100%, AC, not charging.
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
 #include <device/device_types.h> /* io_buf_ptr_t for private OSKext headers */
@@ -187,6 +187,10 @@ MapplePowerSource::timerFired(OSObject *owner, IOTimerEventSource *sender)
 bool
 MapplePowerSource::start(IOService *provider)
 {
+	uint32_t enable = 0;
+	if (!PE_parse_boot_argn("mp_powersrc", &enable, sizeof(enable)) || enable == 0) {
+		return false;
+	}
 	if (bq27z561_present()) {
 		IOLog("BATTERY: BQ27Z561Battery present, static source not published\n");
 		return false;

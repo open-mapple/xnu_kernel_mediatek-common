@@ -7,7 +7,7 @@
  * Cacheable; mt6631_wifi_emi_flush() pushes the CPU's writes out before the MCU reads them.
  * mt6631_wifi_dma_alloc(): the WFDMA rings and buffers (any contiguous range below 4 GiB; the WFDMA takes 36 bits).
  * mt6631_wifi_reserve(): both taken at boot (MTKPwrap::start), before the contiguous scanout surfaces (mp_fb_scanout=1)
- * fragment the memory below 4 GiB; boot-arg mp_wifi=0 skips it (then "wifi on" tries later, and may fail).
+ * fragment the memory below 4 GiB; boot-arg mp_wifi=1 takes it (then "wifi on" tries later, and may fail).
  * Boot-arg mp_wifi_emi=PA: the window at that physical address instead, only if all of it lies in one of the
  * memory holes XNU never manages (mp_mem4g): on spaced 0xbf000000, where Android puts it, inside its Wi-Fi hole and
  * Android's EMI MPU region 27 (AP and CONN allowed).
@@ -101,7 +101,7 @@ extern "C" void mtk_bt_boot(void);                       /* bsd/dev/mtk_bt.c: Bl
 extern "C" void
 mt6631_wifi_reserve(void)
 {
-	uint32_t enable = 1;
+	uint32_t enable = 0;
 	uint64_t emi = 0, dma = 0;
 	PE_parse_boot_argn_alias("mp_wifi", "vivawifi", &enable, sizeof(enable));
 	if (enable == 0) {
