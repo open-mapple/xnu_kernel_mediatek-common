@@ -960,7 +960,7 @@ MappleGPUAccelerator::start(IOService *provider)
 	fFastKick = flag != 0;
 	uint32_t maxMhz = 950;
 	PE_parse_boot_argn_alias("mp_gpu_freqmax", "vivagpufreqmax", &maxMhz, sizeof(maxMhz));
-	fDvfsFast = oppForMHz(maxMhz);
+	fDvfsFast = fDvfsFastMax = oppForMHz(maxMhz);
 	if (fDvfsFast > fOpp) {
 		fDvfsFast = fOpp;       /* never below the floor (mp_gpu_freq) */
 	}
@@ -4341,6 +4341,7 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    mt6781_fmeter_mhz(0, FMETER_ABIST_MFGPLL), gMappleOpp[fClockOpp].khz / 1000);
 		} else if (strncmp(args, "rails own", 9) == 0) {
 			fLkRails = false;       /* the next gpu freq writes VGPU/VSRAM_GPU to the table's values */
+			fDvfsFast = fDvfsFastMax;       /* lkrails held DVFS at 300 MHz; mp_gpu_freqmax applies again */
 			say(o, end, "rails: ours from the next OPP change (now LK's, %s)\n", fDvfsStopped ? fDvfsWhy : "DVFS ready");
 		} else if (strncmp(args, "dvfs", 4) == 0) {
 			if (strncmp(args, "dvfs on", 7) == 0 && !fDvfsStopped && !fLkRails) {

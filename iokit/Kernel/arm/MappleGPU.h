@@ -437,6 +437,7 @@ private:
 	uint32_t fMeterMhz;                 /* its last count of the mfg clock */
 	bool     fLkRails;                  /* mp_gpu_lkrails: VGPU/VSRAM_GPU stay where LK left them; 300 MHz, no DVFS */
 	uint32_t fDvfsFast, fLoadPct;
+	uint32_t fDvfsFastMax;              /* mp_gpu_freqmax's OPP, for when the driver takes the rails over from LK */
 	uint64_t fBusyStart, fBusyNs, fWindowStart, fDvfsUpMs, fDvfsUps, fDvfsDowns;
 	uint64_t fBusyTotal;            /* KA1 busy_ns: absolute time with a job running, since boot */
 	bool     fDvfsBoost;                /* 0137 mp_gpu_boost: fastest OPP while the display waits for frames */
