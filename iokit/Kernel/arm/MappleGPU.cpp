@@ -983,7 +983,7 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 1;
 	PE_parse_boot_argn("mp_gpu_footprint", &flag, sizeof(flag));
 	fFootprint = flag != 0;
-	flag = 1;
+	flag = 0;
 	PE_parse_boot_argn("mp_gpu_prio", &flag, sizeof(flag));
 	fCompositorFirst = flag != 0;
 	flag = 0;

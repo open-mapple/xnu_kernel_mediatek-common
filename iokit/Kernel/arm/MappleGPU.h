@@ -460,7 +460,7 @@ private:
 public:
 	int cacheMode(void) const { return fCacheMode; }
 	bool        fFootprint;         /* mp_gpu_footprint: GPU memory in its process's phys_footprint (1 default) */
-	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (1 default) */
+	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (0 default) */
 	uint64_t    fCompositorPicks;   /* times a backboardd job started ahead of an earlier job of another process */
 	uint32_t    fInflightLimit;     /* mp_gpu_inflight: unfinished jobs a process (not backboardd) may have; 0 off */
 	bool        fSurfaceInUse;      /* mp_gpu_inuse: surfaces of unfinished jobs read as in use (0 default) */
