@@ -208,8 +208,8 @@ extern "C" unsigned mt6781_fmeter_mhz(int ckgen, unsigned id);   /* osfmk/arm64/
 #define DVFS_HOLD_MS            500     /* no step down this soon after a rise */
 #define DVFS_DOWN_MHZ           100     /* then down at most this much per window */
 #define HEAP_CHUNK              (2ull << 20)
-#define GPU_MEMORY_LIMIT        (768ll << 20)  /* default of boot-arg mp_gpu_memtotal (MiB) */
-#define GPU_PROCESS_LIMIT       (384ll << 20)  /* default of boot-arg mp_gpu_mem (MiB, per process) */
+#define GPU_MEMORY_LIMIT        0       /* boot-arg mp_gpu_memtotal (MiB); 0: XNU's wired-memory limit */
+#define GPU_PROCESS_LIMIT       0       /* boot-arg mp_gpu_mem (MiB, per process); 0: none, jetsam's limits apply */
 
 /* ---- MFG (MediaTek) ---- */
 
@@ -470,6 +470,9 @@ struct MappleGPUJob {
 OSDefineMetaClassAndStructors(MappleGPUVM, OSObject);
 
 extern "C" void mapple_task_graphics_footprint(task_t task, int64_t bytes);   /* osfmk/kern/task.c */
+extern "C" void mapple_task_footprints(task_t task, int64_t *phys, int64_t *graphics, int64_t *iokit);
+extern "C" unsigned int vm_page_wire_count;                                    /* osfmk/vm/vm_page.h */
+extern "C" vm_map_size_t vm_global_user_wire_limit;
 
 MappleGPUVM *
 MappleGPUVM::create(MappleGPUAccelerator *g)
@@ -1181,9 +1184,11 @@ MappleGPUAccelerator::vmLink(MappleGPUVM *vm)
 }
 
 /*
- * Gated. Limits: all GPU memory (mp_gpu_memtotal, MiB, default 2048) and per process, summed over its connections
- * (mp_gpu_mem, MiB, default 1024). Refusals end as kIOReturnNoMemory for CREATE_BO, a failed map, or a heap that
- * cannot grow (the chain fails), never a panic.
+ * Gated. GPU memory is in its process's phys_footprint (graphics_footprint, mp_gpu_footprint), so jetsam's per-process
+ * limits and memory pressure govern it. The only default limit is a backstop against a wired-memory panic: no more
+ * once the wired pages would pass XNU's user wire limit (vm_global_user_wire_limit, 80 % of max_mem on a 4 GB phone).
+ * mp_gpu_memtotal and mp_gpu_mem (MiB) set fixed limits instead, for all GPU memory and per process. Refusals end as
+ * kIOReturnNoMemory for CREATE_BO, a failed map, or a heap that cannot grow (the chain fails), never a panic.
  */
 bool
 MappleGPUAccelerator::chargeMemory(MappleGPUVM *vm, int64_t bytes)
@@ -1195,11 +1200,19 @@ MappleGPUAccelerator::chargeMemory(MappleGPUVM *vm, int64_t bytes)
 				proc += v->bytes;
 			}
 		}
-		if (fMemory + bytes > fMemLimit || proc + bytes > fProcLimit) {
+		int64_t wired = (int64_t)ptoa_64(vm_page_wire_count);
+		if (fMemLimit ? fMemory + bytes > fMemLimit : wired + bytes > (int64_t)vm_global_user_wire_limit) {
 			if (fMemRefused++ < 16) {
-				IOLog("GPU: %s[%d] out of GPU memory: +%lld KiB refused (process %lld/%lld MiB, all %lld/%lld "
-				    "MiB)\n", vm->proc, vm->pid, bytes >> 10, proc >> 20, fProcLimit >> 20, fMemory >> 20,
-				    fMemLimit >> 20);
+				IOLog("GPU: %s[%d] out of GPU memory: +%lld KiB refused (process %lld MiB, all %lld MiB, wired "
+				    "%lld/%lld MiB, fixed limit %lld MiB)\n", vm->proc, vm->pid, bytes >> 10, proc >> 20,
+				    fMemory >> 20, wired >> 20, (int64_t)vm_global_user_wire_limit >> 20, fMemLimit >> 20);
+			}
+			return false;
+		}
+		if (fProcLimit && proc + bytes > fProcLimit) {
+			if (fMemRefused++ < 16) {
+				IOLog("GPU: %s[%d] out of GPU memory: +%lld KiB refused (process %lld/%lld MiB)\n", vm->proc,
+				    vm->pid, bytes >> 10, proc >> 20, fProcLimit >> 20);
 			}
 			return false;
 		}
@@ -1221,8 +1234,9 @@ MappleGPUAccelerator::chargeMemory(MappleGPUVM *vm, int64_t bytes)
 void
 MappleGPUAccelerator::memoryDump(char **out, char *end)
 {
-	say(out, end, "memory: %lld KiB (peak %lld KiB, limit %lld MiB, %lld MiB per process), %llu refusals, in the processes' "
-	    "footprints %s\n", fMemory >> 10, fMemPeak >> 10, fMemLimit >> 20, fProcLimit >> 20, fMemRefused,
+	say(out, end, "memory: %lld KiB (peak %lld KiB, fixed limit %lld MiB (0: wired %llu of %llu MiB), %lld MiB per process), "
+	    "%llu refusals, in the processes' footprints %s\n", fMemory >> 10, fMemPeak >> 10, fMemLimit >> 20,
+	    ptoa_64(vm_page_wire_count) >> 20, (uint64_t)vm_global_user_wire_limit >> 20, fProcLimit >> 20, fMemRefused,
 	    fFootprint ? "(mp_gpu_footprint=1)" : "no (mp_gpu_footprint=0)");
 	say(out, end, "wired for the GPU: user memory %lld KiB (%llu prepares, %llu completes), IOSurfaces %lld KiB (%llu "
 	    "prepares, %llu completes)\n", fUserWired >> 10, fUserPrepares, fUserCompletes, fSurfPrepared >> 10, fSurfPrepares,
@@ -4459,8 +4473,9 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				    bms, bsig);
 			}
 			say(o, end, "mem_kib=%lld\nmem_peak_kib=%lld\nmem_limit_mib=%lld\nmem_proc_mib=%lld\nmem_refusals=%llu\n"
-			    "busy_ns=%llu\nvgpu_mv=%u\nvsram_mv=%u\n", fMemory >> 10, fMemPeak >> 10, fMemLimit >> 20,
-			    fProcLimit >> 20, fMemRefused, bns, UV(tvg) / 1000, UV(tvs) / 1000);
+			    "mem_wired_mib=%llu\nmem_wire_limit_mib=%llu\nbusy_ns=%llu\nvgpu_mv=%u\nvsram_mv=%u\n", fMemory >> 10,
+			    fMemPeak >> 10, fMemLimit >> 20, fProcLimit >> 20, fMemRefused, ptoa_64(vm_page_wire_count) >> 20,
+			    (uint64_t)vm_global_user_wire_limit >> 20, bns, UV(tvg) / 1000, UV(tvs) / 1000);
 			for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
 				bool seen = false;
 				for (MappleGPUVM *w = fVMs; w != v; w = w->nextVM) {
@@ -4480,6 +4495,11 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				}
 				say(o, end, "proc.%d.name=%s\nproc.%d.kib=%lld\nproc.%d.bos=%u\nproc.%d.imported_kib=%lld\n", v->pid,
 				    v->proc, v->pid, bytes >> 10, v->pid, bos, v->pid, imported >> 10);
+				/* The task's ledgers: what jetsam sees (phys_footprint) and the parts GPU memory reaches */
+				int64_t phys, graphics, iokit;
+				mapple_task_footprints(v->task, &phys, &graphics, &iokit);
+				say(o, end, "proc.%d.footprint_kib=%lld\nproc.%d.graphics_kib=%lld\nproc.%d.iokit_mapped_kib=%lld\n",
+				    v->pid, phys >> 10, v->pid, graphics >> 10, v->pid, iokit >> 10);
 			}
 		} else if (strncmp(args, "fastkick", 8) == 0) {
 			if (strncmp(args, "fastkick on", 11) == 0) {
