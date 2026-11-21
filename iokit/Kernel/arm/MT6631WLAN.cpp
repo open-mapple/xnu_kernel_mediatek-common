@@ -13,7 +13,8 @@
  *     "Wi-Fi" service, the one whose DHCP gives Settings its tick). newUserClient fails: IO80211.framework then
  *     uses the SIOCGA80211/SIOCSA80211 ioctls on en0.
  *   IONetworkStack on IOResources with an openable user client that refuses the naming command: en0 is born
- *     named, but configd's InterfaceNamer only reports quiet after opening it.
+ *     named, but configd's InterfaceNamer only reports quiet after opening it. Published with Wi-Fi off too: without
+ *     it Settings' pages wait for that quiet until SystemConfiguration gives up.
  *   AppleOLYHAL, the controller's child, only when the node has wifi-vendor: its vendor-id string is
  *     MobileGestalt's WifiVendor (the first AppleOLYHAL service's), which BlueTool chooses its built-in script by.
  * Names would clash with a real IONetworkingFamily port (none planned).
@@ -189,9 +190,7 @@ OSDefineMetaClassAndStructors(IONetworkStack, IOService);
 bool
 IONetworkStack::start(IOService *provider)
 {
-	uint32_t enable = 0;
-	PE_parse_boot_argn_alias("mp_wlan", "vivawlan", &enable, sizeof(enable));
-	if (enable == 0 || !IOService::start(provider)) {
+	if (!IOService::start(provider)) {
 		return false;
 	}
 	setProperty("IOUserClientClass", "IONetworkStackUserClient");
