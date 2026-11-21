@@ -64,6 +64,7 @@ extern "C" void mt6781_cpufreq_start(void);       /* osfmk/arm64/mt6781_cpufreq.
 extern "C" void mtk_audio_start(void);            /* bsd/dev/mtk_audio.c: the codec and the motor are on the PMIC */
 extern "C" void mtk_scp_start(void);              /* bsd/dev/mtk_scp.c: the sensor hub (mp_sensor_steps) */
 extern "C" void mtk_cam_start(void);              /* bsd/dev/mtk_cam.c */
+extern "C" void mtk_ccci_start(void);             /* bsd/dev/mtk_ccci.c: the modem's nodes (mp_md_steps) */
 
 static MTKPwrap *gMapplePwrap;
 
@@ -112,6 +113,7 @@ MTKPwrap::start(IOService *provider)
 	mtk_audio_start();
 	mtk_scp_start();
 	mtk_cam_start();
+	mtk_ccci_start();
 	registerService();
 	{
 		/* the PMIC's RTC (kept by Android / LK, UTC): the calendar at boot (IOKitInitializeTime waits up to
