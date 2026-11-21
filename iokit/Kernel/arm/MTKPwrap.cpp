@@ -265,7 +265,7 @@ MTKPwrap::writeRegulator(uint32_t addr, uint32_t mask, uint32_t value)
 	if (ret == kIOReturnSuccess && (readPMIC(addr, &now) != kIOReturnSuccess || (now & mask) != value)) {
 		ret = kIOReturnIOError;
 	}
-	if (ret != kIOReturnSuccess || (addr != 0x13a6 && addr != 0x1426)) {   /* CPU DVFS steps are not logged */
+	if (ret != kIOReturnSuccess) {   /* DVFS steps many times a second: only failures are said */
 		IOLog("PWRAP: regulator 0x%04x 0x%04x -> 0x%04x (reads 0x%04x) %s\n", addr, old, v, now,
 		    ret == kIOReturnSuccess ? "ok" : "FAILED");
 	}
