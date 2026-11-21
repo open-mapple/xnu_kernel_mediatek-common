@@ -25,7 +25,8 @@
  * volume in the samples; without it, it plays on the speaker.
  *
  * Boot-arg mp_vib_steps (default 0): 0 status; 1 one 100 ms buzz at Android's VIBR voltage;
- * 2 /dev/mapple-haptic runs the motor while iOS's haptic waveform is loud enough: at least 30 ms (Android's vib_timer),
+ * 2 /dev/mapple-haptic runs the motor while iOS's haptic waveform is loud enough: at least mp_vib_ms (default 80; at
+ * Android's 30 ms vib_timer the motor barely spins up and iOS's taps were faint),
  * at most 1 s at a time, then 1 s off. Only Android's full-strength VIBR code (VIBR_VOSEL, MTKPwrap's whitelist).
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
@@ -66,7 +67,7 @@ extern void mt6781_afe_down(void);
 #define VIBR_VOSEL      9               /* 2.8 V: Android's VIBR_ANA_CON0 [11:8] at full strength (its vmax_max), as in
                                          * MTKPwrap.cpp's whitelist */
 
-static uint32_t steps, vib_steps, below_base = 160, gain, secs = 5, rcv = 2;
+static uint32_t steps, vib_steps, vib_ms = 80, below_base = 160, gain, secs = 5, rcv = 2;
 
 static void
 ms(uint32_t n)
@@ -1020,7 +1021,7 @@ vib_haptic(uint32_t peak, uint32_t frames)
 		return;
 	}
 	nanoseconds_to_absolutetime((uint64_t)frames * NSEC_PER_SEC / 48000, &length);
-	nanoseconds_to_absolutetime(30 * NSEC_PER_MSEC, &least);
+	nanoseconds_to_absolutetime((uint64_t)vib_ms * NSEC_PER_MSEC, &least);
 	length = length > least ? length : least;
 	if (now + length > __atomic_load_n(&vib_until, __ATOMIC_RELAXED)) {
 		__atomic_store_n(&vib_until, now + length, __ATOMIC_RELAXED);
@@ -1081,6 +1082,8 @@ mtk_audio_start(void)
 	(void)PE_parse_boot_argn("mp_audio_gain", &gain, sizeof(gain));
 	(void)PE_parse_boot_argn("mp_audio_secs", &secs, sizeof(secs));
 	(void)PE_parse_boot_argn("mp_vib_steps", &vib_steps, sizeof(vib_steps));
+	(void)PE_parse_boot_argn("mp_vib_ms", &vib_ms, sizeof(vib_ms));
+	vib_ms = MIN(MAX(vib_ms, 30), 500);
 	(void)PE_parse_boot_argn("mp_audio_rcv", &rcv, sizeof(rcv));
 	steps = steps > 5 ? 5 : steps;
 	if (steps >= 3 && (PA_FITTED == PA_NONE || (PA_FITTED == PA_AW87319 && !AW_ANDROID))) {
