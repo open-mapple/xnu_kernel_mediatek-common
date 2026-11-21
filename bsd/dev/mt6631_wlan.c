@@ -27,6 +27,7 @@
 #include <sys/kern_event.h>
 #include <sys/kpi_mbuf.h>
 #include <kern/locks.h>
+#include <kern/startup.h>
 #include <net/if.h>
 #include <net/if_types.h>
 #include <net/ethernet.h>
@@ -89,6 +90,15 @@ _Static_assert(sizeof(struct apple80211req) == 40, "apple80211req");
 #define IOC_CHANNELS_INFO       207
 #define IOC_HW_SUPPORTED_CHANNELS 254
 #define IOC_ABORT_SCAN          382
+/* iOS 18's wifid tells the driver these; nothing here acts on them, but refusing them leaves en0 unpowered */
+#define IOC_HOST_AP_MODE        25
+#define IOC_DISPLAY_STATE       365
+#define IOC_DHCP_RENEWAL_DATA   470
+#define IOC_MIMO_CONFIG         473
+#define IOC_HEARTBEAT           481
+#define IOC_EXTERNAL_POWER_STATE 483
+#define IOC_APP_STATE           485
+#define IOC_INFRA_ENUMERATED    512
 
 #define M_POWER_CHANGED         1
 #define M_SSID_CHANGED          2
@@ -642,6 +652,15 @@ wn_set(struct apple80211req *req)
 		printf("WLAN: DISASSOCIATE\n");
 		mt6631_wifi_leave();
 		return 0;
+	case IOC_HOST_AP_MODE:
+	case IOC_DISPLAY_STATE:
+	case IOC_DHCP_RENEWAL_DATA:
+	case IOC_MIMO_CONFIG:
+	case IOC_HEARTBEAT:
+	case IOC_EXTERNAL_POWER_STATE:
+	case IOC_APP_STATE:
+	case IOC_INFRA_ENUMERATED:
+		return 0;
 	default:
 		wn_log_once(true, req->req_type, req->req_len);
 		return EOPNOTSUPP;
@@ -650,14 +669,28 @@ wn_set(struct apple80211req *req)
 
 /* ---- ifnet ---- */
 
+static TUNABLE(uint32_t, wn_trace, "mp_wlan_trace", 0);     /* every request said, the first 400, with its answer */
+
+static int
+wn_traced(bool set, struct apple80211req *req)
+{
+	static uint32_t said;
+	int err = set ? wn_set(req) : wn_get(req);
+	if (wn_trace && said < 400) {
+		said++;
+		printf("WLAN: trace %s %d len %u -> %d\n", set ? "SET" : "GET", req->req_type, req->req_len, err);
+	}
+	return err;
+}
+
 static errno_t
 wn_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
 {
 	switch (cmd) {
 	case SIOCGA80211:
-		return wn_get((struct apple80211req *)data);
+		return wn_traced(false, (struct apple80211req *)data);
 	case SIOCSA80211:
-		return wn_set((struct apple80211req *)data);
+		return wn_traced(true, (struct apple80211req *)data);
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64: {
 		struct ifmediareq *ifmr = (struct ifmediareq *)data;
