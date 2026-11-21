@@ -216,6 +216,25 @@ percent_of(int32_t mv)
 	return 10000;
 }
 
+/* the time to the next look (2 s at mp_gauge=2, else 10 s), cut short when the charger goes in or out: iOS's bolt follows it */
+static void
+wait_for_look(uint32_t level)
+{
+	bool was;
+
+	lck_mtx_lock(&mtkbatt_lock);
+	was = mtkbatt_have && mtkbatt_last.external;
+	lck_mtx_unlock(&mtkbatt_lock);
+	for (unsigned s = level == 2 ? 2 : 10; s > 0; s--) {
+		uint16_t chr = 0;
+
+		delay_for_interval(1000, NSEC_PER_MSEC);
+		if (pmic_read(MT6358_CHR_CON0, &chr) && ((chr & CHR_CON0_CHRDET) != 0) != was) {
+			return;
+		}
+	}
+}
+
 static void
 mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -238,7 +257,7 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
 	if (pmic_read(MT6358_RTC_AL_MTH, &rtc) && ((rtc >> 8) & 0x7f) >= 1 && ((rtc >> 8) & 0x7f) <= 100) {
 		start_hundredths = (int32_t)((rtc >> 8) & 0x7f) * 100;
 	}
-	for (;; delay_for_interval(level == 2 ? 2000 : 10000, NSEC_PER_MSEC)) {
+	for (;; wait_for_look(level)) {
 		struct mtkbatt_state b = { 0 };
 		int32_t sum = 0, good = 0, low = 0x7fff, high = 0, mv, rest_mv, ma = 0, by_voltage, by_charge = -1;
 		uint16_t chr = 0;

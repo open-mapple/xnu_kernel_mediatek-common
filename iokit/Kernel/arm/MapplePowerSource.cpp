@@ -1,5 +1,5 @@
 /*
- * Built-in iOS battery service (boot-arg mp_powersrc=1): the MT6358 fuel gauge (mp_gauge=1) polled every 30 seconds,
+ * Built-in iOS battery service (boot-arg mp_powersrc=1): the MT6358 fuel gauge (mp_gauge=1) read every 2 seconds,
  * or a static 100%, AC, not charging.
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
@@ -166,8 +166,11 @@ MapplePowerSource::poll(void)
 	bool gexternal, gcurrent, gtemp;
 	int status;
 	if (fGauge && mt6358_gauge_read(&hundredths, &gmv, &gma, &gexternal, &gcurrent, &status, &decic, &gtemp)) {
-		/* status as Linux numbers it: 1 charging, 4 full */
-		publish((unsigned)(hundredths + 50) / 100, (unsigned)gmv, gma, gexternal, gexternal, status == 1, status == 4,
+		/*
+		 * status as Linux numbers it: 4 full. powerd shows the bolt (Show Charging UI) from IsCharging alone, so it is
+		 * set whenever the charger is in, also at full and while a computer's port gives less than the phone uses.
+		 */
+		publish((unsigned)(hundredths + 50) / 100, (unsigned)gmv, gma, gexternal, gexternal, gexternal, status == 4,
 		    true, gcurrent, decic * 10, gtemp);
 		return;
 	}
@@ -180,7 +183,7 @@ MapplePowerSource::timerFired(OSObject *owner, IOTimerEventSource *sender)
 	MapplePowerSource *self = OSDynamicCast(MapplePowerSource, owner);
 	if (self && self->fRunning) {
 		self->poll();
-		sender->setTimeoutMS(30000);
+		sender->setTimeoutMS(2000);
 	}
 }
 
@@ -207,7 +210,7 @@ MapplePowerSource::start(IOService *provider)
 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
 			fTimerAdded = true;
 			fRunning = true;
-			fTimer->setTimeoutMS(30000);
+			fTimer->setTimeoutMS(2000);
 		} else {
 			fGauge = false;
 			poll();
