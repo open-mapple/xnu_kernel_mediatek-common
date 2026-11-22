@@ -22,6 +22,7 @@
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -230,12 +231,18 @@ torch_set(uint32_t want, const char *who)
 	return 0;
 }
 
+extern bool mapple_capd_proc(proc_t p);       /* bsd/kern/amfi_stub.c */
+
 static int
 sysctl_torch SYSCTL_HANDLER_ARGS
 {
 #pragma unused(oidp, arg1, arg2)
 	int value, error, changed = 0;
 
+	/* anybody may read it; set by root, or by cameracaptured's capture device with mp_capd=1 */
+	if (req->newptr != USER_ADDR_NULL && proc_suser(req->p) != 0 && !mapple_capd_proc(req->p)) {
+		return EPERM;
+	}
 	lck_mtx_lock(&torch_lock);
 	cool_check();
 	value = (int)level | (overheated ? OVERHEATED : 0);
@@ -253,7 +260,8 @@ sysctl_torch SYSCTL_HANDLER_ARGS
 	return error;
 }
 
-SYSCTL_PROC(_kern, OID_AUTO, mapple_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, sysctl_torch, "I",
+SYSCTL_PROC(_kern, OID_AUTO, mapple_torch, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, NULL, 0,
+    sysctl_torch, "I",
     "the torch: 0 off, 1-3 = 25, 37.5, 50 mA; reads 0x100 while overheated");
 
 void
