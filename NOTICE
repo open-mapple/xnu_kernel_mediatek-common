@@ -1,0 +1,33 @@
+Open Mapple: the XNU kernel, common to MediaTek phones.
+
+- HakiOS (github.com/oosexgang/hakios-xnu-kernel): the Bluetooth and fuel gauge code, which
+  our files took and renamed. MIT, Copyright (c) 2025-2026 the HakiOS authors. Each file, with the upstream
+  path and the upstream commit it came from:
+  bsd/dev/mtk_bt.c: xnu/files/bsd/dev/redwood_mtkbt_skel.c (branch mtk), commit c36d6641
+  bsd/dev/mtk_btsk.c: xnu/files/bsd/dev/redwood_btsk.c (branch mtk), commit c36d6641
+  iokit/Kernel/arm/MappleBluetooth.cpp: xnu/files/iokit/Kernel/RedwoodBluetooth.cpp (branch mtk), commit c36d6641
+  bsd/dev/mt6358_gauge.c: xnu/files/bsd/dev/redwood_mtkbatt.c (branch mtk), commit 8427bcc8
+
+The MIT licence of HakiOS:
+
+MIT License
+
+Copyright (c) 2025-2026 the HakiOS authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
