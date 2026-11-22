@@ -1012,12 +1012,17 @@ out:
 /* ---- the motor ---- */
 
 static uint64_t vib_until;      /* mach time the motor may run to: /dev/mapple-haptic's sink sets it */
+static uint32_t vib_writes, vib_loudest, vib_edges;     /* said once a second while taps come, and the first edges */
 
 static void
 vib_haptic(uint32_t peak, uint32_t frames)
 {
 	uint64_t now = mach_absolute_time(), length, least;
 
+	__atomic_fetch_add(&vib_writes, 1, __ATOMIC_RELAXED);
+	if (peak > vib_loudest) {
+		vib_loudest = peak;
+	}
 	if (peak < vib_floor) {         /* iOS's taps peak at 350..7200 of 32768 here; 2048 dropped most of them */
 		return;
 	}
@@ -1038,7 +1043,7 @@ vib(bool on)
 static void
 vib_thread(__unused void *arg, __unused wait_result_t w)
 {
-	uint64_t second, since = 0, rest = 0;
+	uint64_t second, since = 0, rest = 0, said = 0;
 	bool on = false;
 
 	if (VIBR_VOSEL > 15) {
@@ -1068,8 +1073,21 @@ vib_thread(__unused void *arg, __unused wait_result_t w)
 			rest = now + second;
 		}
 		if (want != on) {
-			on = vib(want) ? want : false;
+			bool ok = vib(want);
+			on = ok ? want : false;
 			since = now;
+			if (want && vib_edges < 20) {
+				vib_edges++;
+				printf("audio: vibr: on %s, en %04x status %04x\n", ok ? "written" : "REFUSED", pmic(0x1d08), pmic(0x1d16));
+			}
+		}
+		if (now - said > second) {
+			uint32_t n = __atomic_exchange_n(&vib_writes, 0, __ATOMIC_RELAXED);
+			if (n != 0) {
+				printf("audio: haptic: %u writes in the last second, loudest %u of 32768\n", n, vib_loudest);
+			}
+			vib_loudest = 0;
+			said = now;
 		}
 	}
 }
