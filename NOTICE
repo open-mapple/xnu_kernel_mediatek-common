@@ -31,3 +31,7 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+- ios-guacamole (github.com/coreycusick/ios-guacamole, commit 396a851): the Wi-Fi
+  association record and the quiet link in bsd/dev/mt6631_wlan.c follow its xnu/ios27/xnu12377-wifi-assoc540.diff and
+  xnu12377-wifi-quiet-link.diff. MIT, Copyright (c) 2026 Corey Cusick.

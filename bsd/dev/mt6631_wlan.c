@@ -129,7 +129,15 @@ static struct {
 	bool        link;
 	uint8_t     logged[64];         /* unknown request types already logged (bit per type < 512) */
 	uint32_t    gets, sets, unknown;
+	volatile bool joining, lost;    /* a join wifid asked for is running; a link loss held back meanwhile */
 } wn;
+
+/*
+ * iOS's ASSOC_DONE handler reads a 540-byte record after the interface name: all zero sends it to request 21 for the
+ * result; shorter, wifid's 0xAA fill reads as a result given and every join fails (-3902). From ios-guacamole
+ * 396a851 (xnu12377-wifi-assoc540.diff, Corey Cusick, MIT).
+ */
+static const uint8_t wn_assoc_record[540];
 
 static void
 wn_event(uint32_t code, const void *payload, uint32_t plen)
@@ -254,12 +262,18 @@ mt6631_wlan_assoc_done(int result)
 			dlil_post_msg(wn.ifp, KEV_DL_SUBCLASS, KEV_DL_LINK_ON, NULL, 0, FALSE);
 		}
 		mt6631_wlan_registry_link(true);
-		wn_event(M_ASSOC_DONE, NULL, 0);
+		wn.joining = wn.lost = false;
+		wn_event(M_ASSOC_DONE, wn_assoc_record, sizeof(wn_assoc_record));
 		wn_event(M_SSID_CHANGED, NULL, 0);
 		wn_event(M_BSSID_CHANGED, NULL, 0);
 		wn_link_event(true, 0);
 	} else {
-		wn_event(M_ASSOC_DONE, NULL, 0);
+		bool lost = wn.lost;
+		wn.joining = wn.lost = false;
+		wn_event(M_ASSOC_DONE, wn_assoc_record, sizeof(wn_assoc_record));
+		if (lost) {
+			mt6631_wlan_link(false, 0);
+		}
 	}
 }
 
@@ -267,6 +281,15 @@ void
 mt6631_wlan_link(bool up, uint32_t reason)
 {
 	if (up || !wn.link) {
+		return;
+	}
+	/*
+	 * The old network dropped for a join wifid asked for is no loss: reported in the middle of the join, wifid fails
+	 * it and never saves the network (ios-guacamole 396a851, xnu12377-wifi-quiet-link.diff). The join's result reports
+	 * the link; a failed join posts the loss then.
+	 */
+	if (wn.joining) {
+		wn.lost = true;
 		return;
 	}
 	wn.link = false;
@@ -635,7 +658,11 @@ wn_set_assoc(const struct apple80211req *req)
 			goto done;
 		}
 		printf("WLAN: ASSOCIATE %s\n", !j.has_pmk ? "open" : cipher == 10 ? "passphrase" : "PMK");
+		wn.joining = true;
 		err = mt6631_wifi_join(&j);
+		if (err != 0) {
+			wn.joining = false;
+		}
 done:
 		bzero(&j, sizeof(j));
 	}
