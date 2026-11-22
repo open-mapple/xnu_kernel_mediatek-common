@@ -96,6 +96,8 @@ _Static_assert(sizeof(struct apple80211req) == 40, "apple80211req");
 #define IOC_DHCP_RENEWAL_DATA   470
 #define IOC_MIMO_CONFIG         473
 #define IOC_HEARTBEAT           481
+#define IOC_SET_PROPERTY        383
+#define IOC_6G_MODE             422
 #define IOC_EXTERNAL_POWER_STATE 483
 #define IOC_APP_STATE           485
 #define IOC_INFRA_ENUMERATED    512
@@ -116,6 +118,7 @@ _Static_assert(sizeof(struct apple80211req) == 40, "apple80211req");
 #define SCAN_DATA_SIZE          5456
 #define SCAN_RESULT_SIZE        1164
 #define ASSOC_DATA_SIZE         592
+#define ASSOC_DATA_SIZE_18      900             /* iOS 18: a u32 before ssid_len, every field after it 4 bytes on */
 #define SUP_CHANNELS_SIZE       4824
 #define CHANNELS_INFO_SIZE      10016
 
@@ -595,36 +598,37 @@ wn_set_scan(const struct apple80211req *req)
 static int
 wn_set_assoc(const struct apple80211req *req)
 {
-	uint8_t *d = kalloc_data(ASSOC_DATA_SIZE, Z_WAITOK | Z_ZERO);
+	uint8_t *d = kalloc_data(ASSOC_DATA_SIZE_18, Z_WAITOK | Z_ZERO);
 	if (d == NULL) {
 		return ENOMEM;
 	}
-	int err = req->req_len >= 0x88 ? wn_in(req, d, MIN(req->req_len, (uint32_t)ASSOC_DATA_SIZE)) : EINVAL;
+	uint32_t o = req->req_len == ASSOC_DATA_SIZE_18 ? 4 : 0;
+	int err = req->req_len >= 0x88 ? wn_in(req, d, MIN(req->req_len, (uint32_t)ASSOC_DATA_SIZE_18)) : EINVAL;
 	if (err == 0) {
 		struct vwl_join j;
 		bzero(&j, sizeof(j));
 		uint32_t sl, klen, cipher;
-		memcpy(&sl, d + 0xc, 4);
-		memcpy(&klen, d + 0x3c, 4);
-		memcpy(&cipher, d + 0x40, 4);
+		memcpy(&sl, d + o + 0xc, 4);
+		memcpy(&klen, d + o + 0x3c, 4);
+		memcpy(&cipher, d + o + 0x40, 4);
 		if (sl == 0 || sl > 32) {
 			err = EINVAL;
 			goto done;
 		}
 		j.ssid_len = (uint8_t)sl;
-		memcpy(j.ssid, d + 0x10, sl);
-		memcpy(j.bssid, d + 0x30, 6);
+		memcpy(j.ssid, d + o + 0x10, sl);
+		memcpy(j.bssid, d + o + 0x30, 6);
 		if (klen == 0) {
 			j.has_pmk = 0;                          /* open */
 		} else if (cipher == 10 && klen >= 8 && klen <= 63) {
 			char pass[64];
-			memcpy(pass, d + 0x48, klen);
+			memcpy(pass, d + o + 0x48, klen);
 			pass[klen] = 0;
 			mt6631_wpa_pmk(pass, j.ssid, j.ssid_len, j.pmk);
 			bzero(pass, sizeof(pass));
 			j.has_pmk = 1;
 		} else if (cipher == 6 && klen == 32) {
-			memcpy(j.pmk, d + 0x48, 32);
+			memcpy(j.pmk, d + o + 0x48, 32);
 			j.has_pmk = 1;
 		} else {
 			err = EINVAL;
@@ -635,8 +639,8 @@ wn_set_assoc(const struct apple80211req *req)
 done:
 		bzero(&j, sizeof(j));
 	}
-	bzero(d, ASSOC_DATA_SIZE);
-	kfree_data(d, ASSOC_DATA_SIZE);
+	bzero(d, ASSOC_DATA_SIZE_18);
+	kfree_data(d, ASSOC_DATA_SIZE_18);
 	return err;
 }
 
@@ -671,6 +675,10 @@ wn_set(struct apple80211req *req)
 	case IOC_EXTERNAL_POWER_STATE:
 	case IOC_APP_STATE:
 	case IOC_INFRA_ENUMERATED:
+	case IOC_COUNTRY_CODE:          /* iOS 18, around a join: nothing here acts on them */
+	case IOC_ABORT_SCAN:
+	case IOC_SET_PROPERTY:
+	case IOC_6G_MODE:
 		return 0;
 	default:
 		wn_log_once(true, req->req_type, req->req_len);
