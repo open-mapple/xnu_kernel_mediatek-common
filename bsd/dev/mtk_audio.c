@@ -26,7 +26,8 @@
  *
  * Boot-arg mp_vib_steps (default 0): 0 status; 1 one 100 ms buzz at Android's VIBR voltage;
  * 2 /dev/mapple-haptic runs the motor while iOS's haptic waveform is loud enough: at least mp_vib_ms (default 80; at
- * Android's 30 ms vib_timer the motor barely spins up and iOS's taps were faint),
+ * Android's 30 ms vib_timer the motor barely spins up and iOS's taps were faint) once the waveform peaks above
+ * mp_vib_floor (default 256 of 32768),
  * at most 1 s at a time, then 1 s off. Only Android's full-strength VIBR code (VIBR_VOSEL, MTKPwrap's whitelist).
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
@@ -67,7 +68,7 @@ extern void mt6781_afe_down(void);
 #define VIBR_VOSEL      9               /* 2.8 V: Android's VIBR_ANA_CON0 [11:8] at full strength (its vmax_max), as in
                                          * MTKPwrap.cpp's whitelist */
 
-static uint32_t steps, vib_steps, vib_ms = 80, below_base = 160, gain, secs = 5, rcv = 2;
+static uint32_t steps, vib_steps, vib_ms = 80, vib_floor = 256, below_base = 160, gain, secs = 5, rcv = 2;
 
 static void
 ms(uint32_t n)
@@ -1017,7 +1018,7 @@ vib_haptic(uint32_t peak, uint32_t frames)
 {
 	uint64_t now = mach_absolute_time(), length, least;
 
-	if (peak < 2048) {      /* 24 dB under full scale: too quiet to be felt as more than the motor's start */
+	if (peak < vib_floor) {         /* iOS's taps peak at 350..7200 of 32768 here; 2048 dropped most of them */
 		return;
 	}
 	nanoseconds_to_absolutetime((uint64_t)frames * NSEC_PER_SEC / 48000, &length);
@@ -1084,6 +1085,7 @@ mtk_audio_start(void)
 	(void)PE_parse_boot_argn("mp_vib_steps", &vib_steps, sizeof(vib_steps));
 	(void)PE_parse_boot_argn("mp_vib_ms", &vib_ms, sizeof(vib_ms));
 	vib_ms = MIN(MAX(vib_ms, 30), 500);
+	(void)PE_parse_boot_argn("mp_vib_floor", &vib_floor, sizeof(vib_floor));
 	(void)PE_parse_boot_argn("mp_audio_rcv", &rcv, sizeof(rcv));
 	steps = steps > 5 ? 5 : steps;
 	if (steps >= 3 && (PA_FITTED == PA_NONE || (PA_FITTED == PA_AW87319 && !AW_ANDROID))) {
