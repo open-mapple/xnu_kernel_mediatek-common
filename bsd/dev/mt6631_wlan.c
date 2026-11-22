@@ -669,14 +669,14 @@ wn_set(struct apple80211req *req)
 
 /* ---- ifnet ---- */
 
-static TUNABLE(uint32_t, wn_trace, "mp_wlan_trace", 0);     /* every request said, the first 400, with its answer */
+static TUNABLE(uint32_t, wn_trace, "mp_wlan_trace", 0);     /* every request said with its answer: 1 the first 400, N the first N */
 
 static int
 wn_traced(bool set, struct apple80211req *req)
 {
 	static uint32_t said;
 	int err = set ? wn_set(req) : wn_get(req);
-	if (wn_trace && said < 400) {
+	if (wn_trace && said < (wn_trace == 1 ? 400 : wn_trace)) {
 		said++;
 		printf("WLAN: trace %s %d len %u -> %d\n", set ? "SET" : "GET", req->req_type, req->req_len, err);
 	}
