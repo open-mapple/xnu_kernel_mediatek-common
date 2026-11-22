@@ -540,9 +540,20 @@ wn_in(const struct apple80211req *req, void *buf, uint32_t n)
 	return copyin((user_addr_t)req->req_data, buf, n);
 }
 
+/* iOS 18's scan request: 72 bytes longer than iOS 16's, its layout not read yet */
+#define SCAN_DATA_SIZE_18       5528
+
 static int
 wn_set_scan(const struct apple80211req *req)
 {
+	if (req->req_len == SCAN_DATA_SIZE_18) {
+		struct vwl_scan s;
+		bzero(&s, sizeof(s));                           /* a broadcast scan on every channel */
+		lck_mtx_lock(wn.mtx);
+		wn.scanIdx = 0;
+		lck_mtx_unlock(wn.mtx);
+		return mt6631_wifi_scan(&s);
+	}
 	if (req->req_len != SCAN_DATA_SIZE) {
 		return EINVAL;
 	}
