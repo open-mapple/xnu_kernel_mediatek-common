@@ -325,7 +325,8 @@ skel_quirks(uint8_t *packet, unsigned length)
 		const bool profiling = packet[5] == 0xe2 && packet[6] == 0xfc && skel_vsc_sub == 0x0d;
 		const bool cal = packet[5] == 0x1b && packet[6] == 0xfd;
 		const bool data = antenna || cal || (packet[5] == 0x48 && packet[6] == 0xfd);
-		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (data ? 1 : 0)));
+		const bool fdda = packet[5] == 0xda && packet[6] == 0xfd;   /* iOS 18's bluetoothd reads 4 bytes back (bcm_vsc.c:336) */
+		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (data ? 1 : 0))));
 
 		packet[1] = 0x0e;
 		packet[2] = (uint8_t)(4 + extra);
