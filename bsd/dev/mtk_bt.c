@@ -243,7 +243,7 @@ mtk_bt_send(const uint8_t *bytes, unsigned length)
  *    answers them; bluetoothd looks in the mask before it sends one and gives up ("HCI initialization failed"). The bits are OR-ed in. So
  *    are Read/Write Default Erroneous Data Reporting (octet 18, bits 2-3): bluetoothd of iOS 16.7 refuses 0x0c5b itself without them.
  */
-static uint8_t skel_vsc_sub;            /* the first parameter of the last 0xfce2 command sent: its kind */
+static uint8_t skel_vsc_sub;            /* the first parameter of the last vendor command sent: 0xfce2's and 0xfce9's kind */
 static uint32_t skel_vsc_said;          /* vendor-command lines said since bluetoothd connected */
 static uint32_t skel_pair_said;         /* pairing, encryption and L2CAP signalling lines, the same */
 
@@ -331,9 +331,10 @@ skel_quirks(uint8_t *packet, unsigned length)
 		 * data size" and no callback otherwise, then "timedout waiting for controller" and a restart), and the parsers of
 		 * some read more after the sub-command (0x26 one byte, 0x2d four, bcm_vsc.c:391 and :844): the sub-command echoed
 		 * and 15 zeros, the antenna answer's length. Every other vendor command gets 16 zeros too: iOS 18's parsers
-		 * assert on an empty answer (bcm_vsc.c:391 and :173 after 0xfe2c, 0xfdf0, 0xfce9).
+		 * assert on an empty answer (bcm_vsc.c:391 and :173 after 0xfe2c, 0xfdf0, 0xfce9). 0xfce9 (LE meta) is answered
+		 * as 0xfce2 is: without its sub-command echoed, BD_VSC_LE_META_ENA_FEATURES timed out the same way.
 		 */
-		const bool olympic = packet[5] == 0xe2 && packet[6] == 0xfc && !antenna && !profiling;
+		const bool olympic = ((packet[5] == 0xe2 && !antenna && !profiling) || packet[5] == 0xe9) && packet[6] == 0xfc;
 		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 16 : (data ? 1 : 16)))));
 
 		packet[1] = 0x0e;
@@ -1023,7 +1024,7 @@ skel_bridge(void)
 			memmove(skel_txq, skel_txq + n, have - n);
 			skel_txq_count = have - n;
 			lck_mtx_unlock(&skel_lock);
-			if (n >= 5 && skel_packet[0] == 1 && skel_packet[1] == 0xe2 && skel_packet[2] == 0xfc) {
+			if (n >= 5 && skel_packet[0] == 1 && (skel_packet[2] >> 2) == 0x3f) {
 				skel_vsc_sub = skel_packet[4];
 			}
 			skel_dump("out", skel_packet, n, &skel_said_out);
