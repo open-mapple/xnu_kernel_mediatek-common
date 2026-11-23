@@ -336,7 +336,9 @@ skel_quirks(uint8_t *packet, unsigned length)
 		 * long: 0xfce9's sub-command 0x1e reads past 16 (bcm_vsc.c:189).
 		 */
 		const bool olympic = ((packet[5] == 0xe2 && !antenna && !profiling) || packet[5] == 0xe9) && packet[6] == 0xfc;
-		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 32 : (data ? 1 : 16)))));
+		/* 0xfdf0, statistics: its parser reads a type, four 16-bit and 33 32-bit counts for type 0 (141 bytes) */
+		const bool stats = packet[5] == 0xf0 && packet[6] == 0xfd;
+		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (stats ? 141 : (olympic ? 32 : (data ? 1 : 16))))));
 
 		packet[1] = 0x0e;
 		packet[2] = (uint8_t)(4 + extra);
@@ -898,7 +900,7 @@ static int
 skel_receive(unsigned wait_ms)
 {
 	static uint32_t said_bad;
-	int length = mtkbt_platform.receive(skel_frame, SKEL_FRAME - 64, wait_ms);     /* (64: room for what skel_quirks adds) */
+	int length = mtkbt_platform.receive(skel_frame, SKEL_FRAME - 160, wait_ms);    /* (160: room for what skel_quirks adds) */
 
 	if (length <= 0) {
 		return length;
