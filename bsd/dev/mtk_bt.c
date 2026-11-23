@@ -332,10 +332,11 @@ skel_quirks(uint8_t *packet, unsigned length)
 		 * some read more after the sub-command (0x26 one byte, 0x2d four, bcm_vsc.c:391 and :844): the sub-command echoed
 		 * and 15 zeros, the antenna answer's length. Every other vendor command gets 16 zeros too: iOS 18's parsers
 		 * assert on an empty answer (bcm_vsc.c:391 and :173 after 0xfe2c, 0xfdf0, 0xfce9). 0xfce9 (LE meta) is answered
-		 * as 0xfce2 is: without its sub-command echoed, BD_VSC_LE_META_ENA_FEATURES timed out the same way.
+		 * as 0xfce2 is: without its sub-command echoed, BD_VSC_LE_META_ENA_FEATURES timed out the same way. Both 32 bytes
+		 * long: 0xfce9's sub-command 0x1e reads past 16 (bcm_vsc.c:189).
 		 */
 		const bool olympic = ((packet[5] == 0xe2 && !antenna && !profiling) || packet[5] == 0xe9) && packet[6] == 0xfc;
-		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 16 : (data ? 1 : 16)))));
+		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 32 : (data ? 1 : 16)))));
 
 		packet[1] = 0x0e;
 		packet[2] = (uint8_t)(4 + extra);
