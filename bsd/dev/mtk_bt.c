@@ -330,10 +330,11 @@ skel_quirks(uint8_t *packet, unsigned length)
 		 * Any other 0xfce2 (Olympic) command: iOS 18's bluetoothd completes it only with 2 or more bytes back ("Invalid
 		 * data size" and no callback otherwise, then "timedout waiting for controller" and a restart), and the parsers of
 		 * some read more after the sub-command (0x26 one byte, 0x2d four, bcm_vsc.c:391 and :844): the sub-command echoed
-		 * and 15 zeros, the antenna answer's length.
+		 * and 15 zeros, the antenna answer's length. Every other vendor command gets 16 zeros too: iOS 18's parsers
+		 * assert on an empty answer (bcm_vsc.c:391 and :173 after 0xfe2c, 0xfdf0, 0xfce9).
 		 */
 		const bool olympic = packet[5] == 0xe2 && packet[6] == 0xfc && !antenna && !profiling;
-		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 16 : (data ? 1 : 0)))));
+		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 16 : (data ? 1 : 16)))));
 
 		packet[1] = 0x0e;
 		packet[2] = (uint8_t)(4 + extra);
