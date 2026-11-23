@@ -326,7 +326,13 @@ skel_quirks(uint8_t *packet, unsigned length)
 		const bool cal = packet[5] == 0x1b && packet[6] == 0xfd;
 		const bool data = antenna || cal || (packet[5] == 0x48 && packet[6] == 0xfd);
 		const bool fdda = packet[5] == 0xda && packet[6] == 0xfd;   /* iOS 18's bluetoothd reads 4 bytes back (bcm_vsc.c:336) */
-		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (data ? 1 : 0))));
+		/*
+		 * Any other 0xfce2 (Olympic) command: iOS 18's bluetoothd completes it only with 2 or more bytes back ("Invalid
+		 * data size" and no callback otherwise, then "timedout waiting for controller" and a restart): the sub-command
+		 * echoed and a 0.
+		 */
+		const bool olympic = packet[5] == 0xe2 && packet[6] == 0xfc && !antenna && !profiling;
+		const unsigned extra = cal ? 64 : (antenna ? 16 : (profiling ? 8 : (fdda ? 4 : (olympic ? 2 : (data ? 1 : 0)))));
 
 		packet[1] = 0x0e;
 		packet[2] = (uint8_t)(4 + extra);
@@ -338,6 +344,9 @@ skel_quirks(uint8_t *packet, unsigned length)
 		}
 		if (cal) {
 			packet[7] = 0x51;               /* the table's number (a guess that bluetoothd took) */
+		}
+		if (olympic) {
+			packet[7] = skel_vsc_sub;
 		}
 		return 7 + extra;
 	}
