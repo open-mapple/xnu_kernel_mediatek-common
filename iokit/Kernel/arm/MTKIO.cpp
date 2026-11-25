@@ -16,6 +16,7 @@
 
 #if defined(MT6781)
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include "MTKIO.h"
 
 /* ---- GPIO ---- */
@@ -214,6 +215,18 @@ MTKI2C::start(IOService *provider)
 	if (fBusId >= MAPPLE_I2C_BUSES) {
 		IOLog("I2C: bad bus-id %u\n", fBusId);
 		return false;
+	}
+	/* a bus whose node names a boot-arg in mp-gate (the camera's: mp_cam_steps) is left closed unless it is set */
+	OSData *gate = OSDynamicCast(OSData, provider->getProperty("mp-gate"));
+	if (gate != NULL && gate->getLength() > 1 && gate->getLength() < 32) {
+		char name[32];
+		uint32_t on = 0;
+		memcpy(name, gate->getBytesNoCopy(), gate->getLength());
+		name[gate->getLength() - 1] = 0;
+		if (!PE_parse_boot_argn(name, &on, sizeof(on)) || on == 0) {
+			IOLog("I2C: bus %u left closed (no %s)\n", fBusId, name);
+			return false;
+		}
 	}
 	/* IMP_IIC_WRAP gate (reg 1): LK leaves the buses it used open; open ours if it did not */
 	uint32_t cgBit = dtU32(provider, "imp-cg-bit", 0xffffffff);
