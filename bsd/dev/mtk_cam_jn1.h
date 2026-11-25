@@ -1,7 +1,8 @@
 /*
  * The S5K JN1 set up as realme's driver for this phone sets it (s5kjn1_mipi_raw_21690: sensor_init, then the mode's
  * setting and set_mirror_flip), in its order and with its delays; streaming stays off. Two of its modes, both RAW10
- * on four lanes: preview (4080x3072, 30 fps; preview_setting) and hs_video (1920x1080, 120 fps; hs_video_setting).
+ * on four lanes: preview (4080x3072, 30 fps; preview_setting) and hs_video (1920x1080; hs_video_setting, then
+ * held to 30 fps by the driver's own frame-length path).
  * For bsd/dev/mtk_cam.c and tools/mtk_cam_jn1_test.c.
  *
  * 0x6028, 0x602A and 0x6F12 are the sensor's indirect access (page, address, data with auto-increment): each RAM
@@ -19,7 +20,7 @@
 #define JN1_DATA                0x6f12
 #define JN1_PAGE_RAM            0x2400
 #define JN1_PAGE_REGS           0x4000
-#define JN1_WRITES              315             /* either mode */
+#define JN1_WRITES              315             /* either mode, before its frame length */
 
 struct cam_jn1_reg {
 	uint16_t reg, val;
@@ -258,17 +259,24 @@ static const struct cam_jn1_mode {
 	size_t nreg;
 	uint32_t fnv;                                   /* writes 1-314 as sent: address and value bytes, FNV-1a */
 	struct cam_jn1_reg check[JN1_CHECKS];           /* read back after the set-up: size, timing, clock, lanes */
+	uint32_t nlate;
+	struct cam_jn1_reg late[2];                     /* after set_mirror_flip */
 } cam_jn1_modes[JN1_MODES] = {
 	{ "preview", cam_jn1_preview_ram, JN1_N(cam_jn1_preview_ram), cam_jn1_preview_reg, JN1_N(cam_jn1_preview_reg),
 	  0x1cb28325u, {
 		{ 0x0340, 0x0fd6 }, { 0x0342, 0x11e8 }, { 0x034c, 0x0ff0 }, { 0x034e, 0x0c00 }, { 0x0136, 0x1800 },
 		{ 0x0114, 0x0301 }, { 0x0306, 0x008c }, { 0x0310, 0x008a }, { 0x0900, 0x0122 }, { 0x0202, 0x0100 },
-	  } },
+	  }, 0, { { 0, 0 } } },
 	{ "hs_video", cam_jn1_hs_ram, JN1_N(cam_jn1_hs_ram), cam_jn1_hs_reg, JN1_N(cam_jn1_hs_reg),
 	  0xd31cbc57u, {
-		{ 0x0340, 0x0496 }, { 0x0342, 0x10a0 }, { 0x034c, 0x0780 }, { 0x034e, 0x0438 }, { 0x0136, 0x1800 },
+		{ 0x0340, 0x125b }, { 0x0342, 0x10a0 }, { 0x034c, 0x0780 }, { 0x034e, 0x0438 }, { 0x0136, 0x1800 },
 		{ 0x0114, 0x0300 }, { 0x0306, 0x0096 }, { 0x0310, 0x0064 }, { 0x0900, 0x0144 }, { 0x0202, 0x0100 },
-	  } },
+	  },
+	  /*
+	   * 30 fps: set_max_framerate_by_scenario(HIGH_SPEED_VIDEO, 300) gives 600000000 / 300 * 10 / 4256 = 4699
+	   * lines, written by set_dummy (realme's driver :7149-7168, :559-567); the table's own 0x0340 is 1174 (120 fps)
+	   */
+	  2, { { 0x0340, 0x125b }, { 0x0342, 0x10a0 } } },
 };
 
 enum { CAM_JN1_WRITE, CAM_JN1_WAIT, CAM_JN1_CHECK_ID };
@@ -415,9 +423,9 @@ cam_jn1_send(void *c, int kind, uint16_t reg, uint16_t val)
 
 /*
  * The set-up in mode (JN1_PREVIEW, JN1_HS_VIDEO), once the JN1 is powered and its ID reads 38 e1: nothing is
- * written unless the mode's table hashes to its fnv, and nothing more after the first failure (the caller then powers off). Then reads only: the ID, the
- * mode registers, standby (0x0100 = 0) and the frame count (0x0005 = 0xff: never streamed). True when all 315
- * writes went out and everything read back as expected.
+ * written unless the mode's table hashes to its fnv, and nothing more after the first failure (the caller then
+ * powers off). Then reads only: the ID, the mode registers, standby (0x0100 = 0) and the frame count (0x0005 =
+ * 0xff: never streamed). True when all its writes went out and everything read back as expected.
  */
 static inline bool
 cam_jn1_setup(const struct cam_jn1_io *io, uint32_t mode, char *out, size_t len, size_t *op)
@@ -446,9 +454,17 @@ cam_jn1_setup(const struct cam_jn1_io *io, uint32_t mode, char *out, size_t len,
 		if (!ok) {
 			JN1_SAY(&s, "cam: step 2: write 315 (0x0101, read %02x): no answer or past the time limit\n", v);
 		}
+		for (i = 0; ok && i < m->nlate; i++) {
+			ok = !io->late(io->ctx) && io->wr(io->ctx, m->late[i].reg, m->late[i].val, 2);
+			s.writes += ok;
+			if (!ok) {
+				JN1_SAY(&s, "cam: step 2: write %u (%#06x <- %#06x): no answer or past the time limit\n",
+				    s.writes + 1, m->late[i].reg, m->late[i].val);
+			}
+		}
 	}
 	JN1_SAY(&s, "cam: step 2: %s: %u of %u writes, fnv of 1-314 %#x (%s), 0x0002 = %02x\n", m->name, s.writes,
-	    JN1_WRITES, s.fnv, s.writes >= JN1_WRITES - 1 && s.fnv == m->fnv ? "as listed" : "partial", rev);
+	    JN1_WRITES + m->nlate, s.fnv, s.writes >= JN1_WRITES - 1 && s.fnv == m->fnv ? "as listed" : "partial", rev);
 	if (!ok) {
 		*op = s.o;
 		return false;

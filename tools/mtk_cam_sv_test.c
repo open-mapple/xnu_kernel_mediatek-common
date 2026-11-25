@@ -159,7 +159,8 @@ main(int argc, char **argv)
 	reset_fake();
 	o = 0;
 	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && strstr(out, "as set: the sensor may stream"));
-	assert(f.reg[SV_IMGO_XSIZE / 4] == 2399 && f.reg[SV_IMGO_YSIZE / 4] == 1079 && f.reg[SV_IMGO_STRIDE / 4] == 0x08070960);
+	assert(f.reg[SV_IMGO_XSIZE / 4] == 2399 && f.reg[SV_IMGO_YSIZE / 4] == 1079);
+	assert(f.reg[SV_IMGO_STRIDE / 4] == 0x08070960);
 	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
 
 	/* before the stream: mux, reset, the table (MODULE_EN held back), ours, MODULE_EN; then the read-backs */
@@ -188,7 +189,7 @@ main(int argc, char **argv)
 	}
 	assert(f.reg[SV_IMGO_BASE / 4] == 0x80000000 && f.reg[SV_DMA2_BASE / 4] == 0x80000000 + CAM_BUF_SLOT);
 	assert(f.reg[SV_IMGO_XSIZE / 4] == g.line - 1 && f.reg[SV_IMGO_YSIZE / 4] == g.lines - 1);
-	assert(f.reg[SV_IMGO_STRIDE / 4] == 0x080713f0 && f.reg[SV_FBC_CTL1 / 4] == 0 && f.reg[0x018 / 4] == 0x11);
+	assert(f.reg[SV_IMGO_STRIDE / 4] == 0x080713f0 && f.reg[SV_FBC_CTL1 / 4] == 0x8001 && f.reg[0x018 / 4] == 0x11);
 	assert(f.reg[SV_MODULE_EN / 4] == 0x40000015 && f.reg[SV_TG_VF_CON / 4] == 0);
 	assert((uint64_t)3072 * 5104 <= CAM_BUF_FRAME_AREA && 8160u * 3072 <= CAM_BUF_FRAME_AREA);
 	assert(CAM_BUF_SLOT + CAM_BUF_SLOT_LEN < CAM_BUF_SIZE);

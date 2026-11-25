@@ -222,10 +222,16 @@ main(void)
 	f.reg[0x0005] = 0x00;
 	assert(!run() && strstr(out, "frame count 0x0005 reads 00"));
 
-	/* hs_video: the same 315 writes in the same frame (writes 8-37 global, 38 the mode's RAM, 275 its registers) */
+	/*
+	 * hs_video: the same 315 writes in the same frame (writes 8-37 global, 38 the mode's RAM, 275 its registers),
+	 * then 30 fps: 0x0340 4699 and 0x0342 4256 after the mirror write
+	 */
 	mode = JN1_HS_VIDEO;
 	reset();
-	assert(run() && strstr(out, "hs_video: 315 of 315 writes") && strstr(out, "as listed") && strstr(out, "as expected"));
+	assert(run() && strstr(out, "hs_video: 317 of 317 writes") && strstr(out, "as listed") && strstr(out, "as expected"));
+	assert(f.ev[at_write(316)].reg == 0x0340 && f.ev[at_write(316)].val == 4699 && f.ev[at_write(316)].bytes == 2);
+	assert(f.ev[at_write(317)].reg == 0x0342 && f.ev[at_write(317)].val == 4256 && f.ev[at_write(317)].bytes == 2);
+	assert(at_write(316) > at_write(315));
 	for (i = 0, w = 0, h = 0x811c9dc5u; i < f.nev; i++) {
 		if (f.ev[i].kind == EV_WR && ++w < JN1_WRITES) {
 			assert(f.ev[i].reg != 0x0100 && (f.ev[i].reg < 0x0a00 || f.ev[i].reg > 0x0a1f));

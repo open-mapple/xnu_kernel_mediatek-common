@@ -15,8 +15,8 @@
  *    (MTKI2C), so all is off within 5 s of the first step.
  * 2  only on the USB link's "cam init": step 1's power-up, then, 12 ms after MCLK, the JN1 set up for its preview
  *    mode (or with mp_cam_mode=hs its hs_video mode, 1920x1080) as realme's driver sets it (mtk_cam_jn1.h;
- *    streaming stays off) and its registers read back; then step 1's off. Nothing is written to the sensor unless its ID reads 38 e1, and nothing more after the first write it
- *    doesn't answer or that comes past UP_MS.
+ *    streaming stays off) and its registers read back; then step 1's off. Nothing is written to the sensor unless
+ *    its ID reads 38 e1, and nothing more after the first write it doesn't answer or that comes past UP_MS.
  * 3  only on the USB link's "cam stream FNV": steps 1 and 2, then the CSI-2 receiver powered (CAM and CSI domains,
  *    SENINF's gate: osfmk/arm64/mt6781_cam.c) and set up from the table in CAM_RX_TABLE (mtk_cam_rx.h) if it hashes
  *    to FNV; the JN1 streams for 200 ms while the receiver's counters are read; then stream off, the receiver's
@@ -79,6 +79,8 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 #define CAM_SV_TABLE    "/private/var/root/cam-camsv.txt"
 #define CAM_FRAME_FILE  "/private/var/root/cam-frame.raw"
 #define FRAME_WAIT_MS   100     /* for camsv3's first PASS1_DONE once its TG is on (a frame is 33 ms) */
+#define SENINF1_CSI2_IRQ 0x1a004ac8u    /* SENINF1's CSI-2 and mux interrupt status, write 1 to clear (seninf.c) */
+#define SENINF1_MUX_IRQ  0x1a004d18u
 #define FRAME_END_MS    40
 #define MACRO_BUS       8
 #define GC02M1_ID       0x02e0  /* kd_imgsensor.h GC02M1_SENSOR_ID, at 0xF0 (high) and 0xF1 */
@@ -315,7 +317,7 @@ frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
 }
 
 /*
- * One frame: camsv3's TG on (its DMA address already set), and off at its first PASS1_DONE, in the vertical blank
+ * One frame: camsv3's TG on since before stream-on (frame_arm), and off at its first PASS1_DONE, in the vertical blank
  * before the next frame, so nothing overwrites the frame; off at FRAME_WAIT_MS if PASS1_DONE never comes. camsv3's
  * interrupt status (read-clear, the kernel's on XNU) and the JN1's frame count are collected throughout.
  */
@@ -345,18 +347,39 @@ frame_dump(uint32_t at, char *out, size_t len, size_t *op)
 	*op = o;
 }
 
+/*
+ * Before the JN1's stream-on, so camsv3 sees the first frame from its start: SENINF1's CSI-2 and mux interrupt
+ * status cleared as seninf.c:223/234 does (read after the frame), camsv3's state logged, its TG on.
+ */
 static void
-frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
+frame_arm(const struct cam_jn1_io *jio, uint8_t *fc0, uint32_t *fbc0, char *out, size_t len, size_t *op)
 {
-	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, done = 0, off_at = 0, size = 0, fbc0 = 0, fbc = 0, sof = 0, b,
-	    mux = 0;
-	uint8_t fc0 = 0xff, fc = 0xff;
+	uint32_t v, w[3] = { 0 };
 	size_t o = *op;
 
-	(void)jio->rd(jio->ctx, 0x0005, &fc0, 1);
-	(void)sv_rw(NULL, false, SV_FBC_CTL2, &fbc0);
+	v = 0xffffffffu;
+	(void)rx_rw(NULL, true, SENINF1_CSI2_IRQ, &v);
+	v = 0xffffffffu;
+	(void)rx_rw(NULL, true, SENINF1_MUX_IRQ, &v);
+	(void)jio->rd(jio->ctx, 0x0005, fc0, 1);
+	(void)sv_rw(NULL, false, SV_FBC_CTL2, fbc0);
+	(void)sv_rw(NULL, false, SV_SW_CTL, &w[0]);
+	(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &w[1]);
+	(void)sv_rw(NULL, false, SV_FBC_CTL1, &w[2]);
+	say("cam: step 4: before TG on: SW_CTL %#x, DMA status %#x, FBC %08x %08x\n", w[0], w[1], w[2], *fbc0);
 	v = 1;
 	(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
+	*op = o;
+}
+
+static void
+frame_capture(const struct cam_jn1_io *jio, uint8_t fc0, uint32_t fbc0, char *out, size_t len, size_t *op)
+{
+	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, done = 0, off_at = 0, size = 0, fbc = 0, sof = 0, b,
+	    mux = 0, csi_irq = 0, mux_irq = 0, at_off[5] = { 0 };
+	uint8_t fc = 0xff;
+	size_t o = *op;
+
 	for (t = 1; t <= FRAME_WAIT_MS + FRAME_END_MS; t++) {
 		delay_for_interval(1, NSEC_PER_MSEC);
 		if (sv_rw(NULL, false, SV_INT_STATUS, &v)) {
@@ -370,6 +393,11 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 			moved = t;
 		}
 		if (!off_at && (done || t == FRAME_WAIT_MS)) {
+			(void)sv_rw(NULL, false, SV_TG_VF_CON, &at_off[0]);
+			(void)sv_rw(NULL, false, SV_SW_CTL, &at_off[1]);
+			(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &at_off[2]);
+			(void)sv_rw(NULL, false, SV_FBC_CTL2, &at_off[3]);
+			(void)sv_rw(NULL, false, SV_TG_SIZE, &at_off[4]);
 			v = 0;
 			(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
 			off_at = t;
@@ -383,9 +411,14 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 	(void)sv_rw(NULL, false, SV_FBC_CTL2, &fbc);
 	(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &sof);
 	(void)rx_rw(NULL, false, CAM_MUX0_SIZE + 5 * 0x10, &mux);
+	(void)rx_rw(NULL, false, SENINF1_CSI2_IRQ, &csi_irq);
+	(void)rx_rw(NULL, false, SENINF1_MUX_IRQ, &mux_irq);
 	frame_taken = true;
-	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, PASS1_DONE at %u ms%s, TG off at %u ms; TG size "
-	    "%#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)",
+	say("cam: step 4: just before TG off: VF_CON %#x, SW_CTL %#x, DMA status %#x, FBC %08x, TG size %#x; SENINF1 "
+	    "after: CSI-2 interrupt status %#x, mux interrupt status %#x\n", at_off[0], at_off[1], at_off[2], at_off[3],
+	    at_off[4], csi_irq, mux_irq);
+	say("cam: step 4: TG on before stream-on; the JN1's frame count moved at %u ms%s, PASS1_DONE at %u ms%s, TG off "
+	    "at %u ms; TG size %#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)",
 	    done, done ? "" : " (NEVER)", off_at, size, size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
 	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
 	for (b = 0; b < 32; b++) {
@@ -415,8 +448,8 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv, const struct
 	static uint32_t pre[CAM_RX_MAX], first[CAM_RX_MAX], last[CAM_RX_MAX];
 	static const uint32_t key[4] = { 0x1a004d30, 0x1a004508, 0x1a004adc, 0x1a004ac8 };    /* sizes, packets, status */
 	const struct cam_rx_io io = { NULL, rx_rw };
-	uint32_t done = 0, i, k;
-	uint8_t fc0 = 0xff, fc = 0xff;
+	uint32_t done = 0, i, k, sv_fbc0 = 0;
+	uint8_t fc0 = 0xff, fc = 0xff, sv_fc0 = 0xff;
 	size_t o = *op;
 	bool pwr = false, streamed = false, sent = false;
 	int at;
@@ -432,13 +465,16 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv, const struct
 	} else if (pwr && done == tb->nw && sv != NULL && !frame_setup(sv, out, len, &o)) {
 		say("cam: step 4: no stream\n");
 	} else if (pwr && done == tb->nw) {
+		if (sv != NULL) {
+			frame_arm(jio, &sv_fc0, &sv_fbc0, out, len, &o);
+		}
 		jio->wait_ms(jio->ctx, 5);
 		sent = jio->wr(jio->ctx, 0x0100, 0x01, 1);
 		jio->wait_ms(jio->ctx, 5);
 		say("cam: step 3: stream on: %s\n", sent ? "0x0100 <- 01" : "0x0100 <- 01 not answered");
 		streamed = true;
 		if (sent && sv != NULL) {
-			frame_capture(jio, out, len, &o);
+			frame_capture(jio, sv_fc0, sv_fbc0, out, len, &o);
 		}
 		for (k = 0; sent && sv == NULL && k < STREAM_SAMPLES; k++) {
 			if (k > 0) {

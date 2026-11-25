@@ -2,10 +2,10 @@
  * Step 4's capture (bsd/dev/mtk_cam.c, tools/mtk_cam_sv_test.c): camsv3 (MT6781's 0x1a092000) takes the JN1's image
  * from cam mux 5 and writes one RAW10 frame into a buffer of ours. camsv3's own settings come from a table pushed to
  * the phone (the values Android's camera HAL leaves there, and its TG values for this image); the DMA's address,
- * size and line length, FBC off and cam mux 5 are set here and read back before the sensor streams. The frame's
- * size is the table's TG grab window (the sensor mode's), RAW10. The buffer holds the worst case: 4080 pixels at 2
- * bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address, then a guard. Nothing of the frame's
- * content is logged.
+ * size and line length, FBC for one buffer and cam mux 5 are set here and read back before the sensor streams. The
+ * frame's size is the table's TG grab window (the sensor mode's), RAW10. The buffer holds the worst case: 4080
+ * pixels at 2 bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address, then a guard. Nothing of the
+ * frame's content is logged.
  */
 #ifndef MTK_CAM_SV_H
 #define MTK_CAM_SV_H
@@ -35,6 +35,12 @@
 #define SV_IMGO_STRIDE          0x438u
 #define SV_DMA2_BASE            0x804u          /* moves with the image's address in every snapshot of Android's */
 #define SV_FBC_CTL1             0xa00u
+/*
+ * FBC_EN with FBC_NUM 1, FBC_MODE 0 (realme's cameraisp mt6853 inc/cam_regs.h:759-770): camera_isp.c:9127-9146
+ * counts a frame as dropped while CTL1 is 0, and in this mode while FBC_NUM - FBC_CNT is 0: one frame written, the
+ * rest dropped. Android runs queue mode (0x8c00), whose buffers its HAL enqueues by a register in no realme source.
+ */
+#define SV_FBC_ONE              0x8001u
 #define SV_FBC_CTL2             0xa04u
 #define CAM_MUX_CTRL1           0x1a004404u     /* cam muxes 4-7, a source a byte: byte 1 is cam mux 5's */
 /*
@@ -167,8 +173,8 @@ cam_sv_reset(const struct cam_sv_io *io)
 /*
  * Before the sensor streams: cam mux 5 takes cam mux 0's OPT and size-check words, then SENINF1's mux; camsv3 reset,
  * the table's lines (MODULE_EN last), then ours: DMA base, second DMA address (the slot), line length, lines,
- * stride, FBC off. True only if everything reads back as written and the frame fits: then and only then may the
- * sensor stream.
+ * stride, FBC for one buffer. True only if everything reads back as written and the frame fits: then and only then
+ * may the sensor stream.
  */
 static inline bool
 cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t buf_pa, struct cam_sv_state *st,
@@ -237,7 +243,7 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 		} ours[] = {
 			{ SV_IMGO_BASE, (uint32_t)buf_pa }, { SV_DMA2_BASE, (uint32_t)slot },
 			{ SV_IMGO_XSIZE, g.line - 1 }, { SV_IMGO_YSIZE, g.lines - 1 },
-			{ SV_IMGO_STRIDE, (stride & 0xffff0000u) | g.stride }, { SV_FBC_CTL1, 0 },
+			{ SV_IMGO_STRIDE, (stride & 0xffff0000u) | g.stride }, { SV_FBC_CTL1, SV_FBC_ONE },
 			{ SV_MODULE_EN, module_en },
 		};
 
