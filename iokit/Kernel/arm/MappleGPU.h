@@ -144,6 +144,7 @@ public:
 	 * page->completed = the highest seq with every job up to it finished.
 	 */
 	uint64_t   seqNext, seqDone;
+	uint64_t   boostSeq;      /* mp_gpu_pi: its queued jobs up to this number start before other queued work */
 	MappleGPUJob *jobHead, *jobTail;
 	IOBufferMemoryDescriptor *completionMD;
 	struct vgpu_completion   *completion;
@@ -344,7 +345,8 @@ private:
 	void unlinkQueued(uint32_t slot, MappleGPUJob *job, MappleGPUJob *prev);
 	MappleGPUJob *nextStartable(uint32_t slot, bool forArm);
 	void throttleSubmit(MappleGPUVM *vm);
-	MappleGPUJob *nextStartableOf(uint32_t slot, bool forArm, bool compositorOnly);
+	MappleGPUJob *nextStartableOf(uint32_t slot, bool forArm, uint8_t filter);   /* filter: 0 any, 1 backboardd's, 2 boosted */
+	void boostFence(MappleGPUFence *f, uint32_t depth);
 	void kick(void);
 	void startJob(uint32_t slot, MappleGPUJob *job);
 	void jsWrite(uint32_t slot, MappleGPUJob *job, uint32_t config);
@@ -461,6 +463,8 @@ public:
 	int cacheMode(void) const { return fCacheMode; }
 	bool        fFootprint;         /* mp_gpu_footprint: GPU memory in its process's phys_footprint (1 default) */
 	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (0 default) */
+	bool        fPriorityInherit;   /* mp_gpu_pi: the jobs a backboardd job waits for start first (0 default) */
+	uint64_t    fPiBoosts, fPiPicks;   /* connections' queued jobs boosted; jobs started ahead of an earlier one because boosted */
 	uint64_t    fCompositorPicks;   /* times a backboardd job started ahead of an earlier job of another process */
 	uint32_t    fInflightLimit;     /* mp_gpu_inflight: unfinished jobs a process (not backboardd) may have; 0 off */
 	bool        fSurfaceInUse;      /* mp_gpu_inuse: surfaces of unfinished jobs read as in use (0 default) */

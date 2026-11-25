@@ -987,6 +987,9 @@ MappleGPUAccelerator::start(IOService *provider)
 	PE_parse_boot_argn("mp_gpu_prio", &flag, sizeof(flag));
 	fCompositorFirst = flag != 0;
 	flag = 0;
+	PE_parse_boot_argn("mp_gpu_pi", &flag, sizeof(flag));
+	fPriorityInherit = flag != 0;
+	flag = 0;
 	PE_parse_boot_argn("mp_gpu_inflight", &flag, sizeof(flag));
 	fInflightLimit = flag < 0 ? 0 : (uint32_t)flag;
 	flag = 0;
@@ -2506,6 +2509,11 @@ MappleGPUAccelerator::submit(MappleGPUVM *vm, uint64_t jc, uint32_t requirements
 	}
 	vm->jobTail = job;
 	vm->seqUpdate();
+	if (fPriorityInherit && deps != NULL && strcmp(vm->proc, "backboardd") == 0) {
+		for (unsigned int i = 0; i < deps->getCount(); i++) {
+			boostFence((MappleGPUFence *)deps->getObject(i), 0);
+		}
+	}
 	if (seqOut != NULL) {
 		*seqOut = job->seq;
 	}
@@ -2694,7 +2702,7 @@ MappleGPUAccelerator::nextStartable(uint32_t slot, bool forArm)
 	 * the job already on the slot is not stopped.
 	 */
 	if (fCompositorFirst) {
-		MappleGPUJob *job = nextStartableOf(slot, forArm, true);
+		MappleGPUJob *job = nextStartableOf(slot, forArm, 1);
 		if (job != NULL) {
 			if (job != fQueue[slot] && !forArm) {
 				fCompositorPicks++;
@@ -2702,17 +2710,60 @@ MappleGPUAccelerator::nextStartable(uint32_t slot, bool forArm)
 			return job;
 		}
 	}
-	return nextStartableOf(slot, forArm, false);
+	if (fPriorityInherit) {
+		MappleGPUJob *job = nextStartableOf(slot, forArm, 2);
+		if (job != NULL) {
+			if (job != fQueue[slot] && !forArm) {
+				fPiPicks++;
+			}
+			return job;
+		}
+	}
+	return nextStartableOf(slot, forArm, 0);
+}
+
+/*
+ * mp_gpu_pi, priority inheritance: a backboardd job waits for `f`. The queued job that signals it, and the jobs ahead of it in
+ * its connection (they run first), start before other queued work, and so do the jobs those wait for, a few levels
+ * deep. Without it backboardd's frame waits for a poster's job that sits behind everyone else's queued jobs.
+ */
+void
+MappleGPUAccelerator::boostFence(MappleGPUFence *f, uint32_t depth)
+{
+	if (f == NULL || f->signalled || depth >= 4) {
+		return;
+	}
+	for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
+		for (MappleGPUJob *j = v->jobHead; j != NULL; j = j->vmNext) {
+			if (j->fence != f) {
+				continue;
+			}
+			if (j->startAt != 0) {
+				return;                 /* running: nothing to move */
+			}
+			if (j->seq > v->boostSeq) {
+				v->boostSeq = j->seq;
+				fPiBoosts++;
+			}
+			for (MappleGPUJob *k = v->jobHead; k != NULL && k->seq <= j->seq; k = k->vmNext) {
+				for (unsigned int i = 0; k->startAt == 0 && k->deps != NULL && i < k->deps->getCount(); i++) {
+					boostFence((MappleGPUFence *)k->deps->getObject(i), depth + 1);
+				}
+			}
+			return;
+		}
+	}
 }
 
 MappleGPUJob *
-MappleGPUAccelerator::nextStartableOf(uint32_t slot, bool forArm, bool compositorOnly)
+MappleGPUAccelerator::nextStartableOf(uint32_t slot, bool forArm, uint8_t filter)
 {
 	MappleGPUVM *blocked[16];
 	uint32_t n = 0;
 	MappleGPUJob *prev = NULL;
 	for (MappleGPUJob *job = fQueue[slot]; job != NULL; prev = job, job = job->next) {
-		if (vmListed(blocked, n, job->vm) || (compositorOnly && strcmp(job->vm->proc, "backboardd") != 0)) {
+		if (vmListed(blocked, n, job->vm) || (filter == 1 && strcmp(job->vm->proc, "backboardd") != 0) ||
+		    (filter == 2 && job->seq > job->vm->boostSeq)) {
 			continue;
 		}
 		bool ok = true;
@@ -4586,8 +4637,8 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			    fMemPeak >> 10, fMemLimit >> 20, processLimit() >> 20, fMemRefused, ptoa_64(vm_page_wire_count) >> 20,
 			    (uint64_t)vm_global_user_wire_limit >> 20, bns, UV(tvg) / 1000, UV(tvs) / 1000);
 			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\ninflight_limit=%u\nsurface_inuse=%d\n"
-			    "surfaces_in_use=%d\n", fCompositorFirst, fCompositorPicks, fInflightLimit, fSurfaceInUse,
-			    fSurfacesInUse);
+			    "surfaces_in_use=%d\npriority_inherit=%d\npi_boosts=%llu\npi_picks=%llu\n", fCompositorFirst,
+			    fCompositorPicks, fInflightLimit, fSurfaceInUse, fSurfacesInUse, fPriorityInherit, fPiBoosts, fPiPicks);
 			for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
 				bool seen = false;
 				for (MappleGPUVM *w = fVMs; w != v; w = w->nextVM) {
