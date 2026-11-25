@@ -145,7 +145,7 @@ MTKGPIO::getInput(uint32_t pin, bool *high)
 
 OSDefineMetaClassAndStructors(MTKI2C, IOService);
 
-#define MAPPLE_I2C_BUSES          8
+#define MAPPLE_I2C_BUSES          10      /* i2c0-i2c9 */
 #define IMP_CG_STA              0xe00   /* clk-mt6781.c imp_cg_regs: 1 = gated */
 #define IMP_CG_CLR              0xe04
 
