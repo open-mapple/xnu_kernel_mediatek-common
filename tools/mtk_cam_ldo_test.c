@@ -64,6 +64,25 @@ main(void)
 		assert(cam_jn1_seq[1].mv == 1800 && cam_jn1_seq[2].mv == 1050 && cam_jn1_seq[3].mv == 2900 &&
 		    cam_jn1_seq[4].mv == 2900);
 	}
+	/* the macro: realme's order and delays, only outputs and enables step 1 already writes (ldo_wr's allow-list) */
+	{
+		static const uint8_t kind[] = { CAM_SEQ_RST, CAM_SEQ_LDO, CAM_SEQ_LDO, CAM_SEQ_RST, CAM_SEQ_MCLK };
+		static const uint8_t ms[] = { 3, 1, 1, 5, 3 };
+
+		assert(CAM_MACRO_SEQ_N == 5);
+		for (uint32_t i = 0; i < CAM_MACRO_SEQ_N; i++) {
+			const struct cam_seq *q = &cam_macro_seq[i];
+			bool listed = q->kind != CAM_SEQ_LDO;
+
+			assert(q->kind == kind[i] && q->ms == ms[i]);
+			for (uint32_t k = 0; k < CAM_JN1_SEQ_N && !listed; k++) {
+				listed = cam_jn1_seq[k].kind == CAM_SEQ_LDO && cam_jn1_seq[k].n == q->n && cam_jn1_seq[k].mv == q->mv;
+			}
+			assert(listed && (q->kind != CAM_SEQ_LDO || (CAM_LDO_BIT(q->n) & CAM_LDO_JN1_ALL)));
+		}
+		assert(cam_macro_seq[0].n == 0 && cam_macro_seq[3].n == 1);
+		assert(cam_macro_seq[1].n == 7 && cam_macro_seq[1].mv == 1800 && cam_macro_seq[2].n == 3);
+	}
 	printf("mtk_cam_ldo: ok\n");
 	return 0;
 }

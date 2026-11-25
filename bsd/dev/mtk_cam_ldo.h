@@ -64,4 +64,20 @@ static const struct cam_seq {
 };
 
 #define CAM_JN1_SEQ_N           (sizeof(cam_jn1_seq) / sizeof(cam_jn1_seq[0]))
+
+/*
+ * The GC02M1 macro's power-up (camera 2), realme's sequence for GC02M1HLT and GC02M1SHINE alike
+ * (imgsensor_hwcfg_mt6781.c:353-376): no DVDD; DOVDD and AVDD from the LDO chip on the JN1's own rails (wl2864.c:
+ * MAIN2's DOVDD is CAMERA_LDO_VDDIO, LDO7, and its AVDD CAMERA_LDO_AVDD1, LDO3), and AVDD's 2.8 V request is the
+ * JN1's, which Android set as 2.9 V. Off in reverse, as for the JN1.
+ */
+static const struct cam_seq cam_macro_seq[] = {
+	{ CAM_SEQ_RST, 0, 0, 3 },
+	{ CAM_SEQ_LDO, 7, 1800, 1 },
+	{ CAM_SEQ_LDO, 3, 2900, 1 },
+	{ CAM_SEQ_RST, 1, 0, 5 },
+	{ CAM_SEQ_MCLK, 0, 0, 3 },
+};
+
+#define CAM_MACRO_SEQ_N         (sizeof(cam_macro_seq) / sizeof(cam_macro_seq[0]))
 #endif

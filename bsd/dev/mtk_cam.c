@@ -26,6 +26,10 @@
  *    (mtk_cam_sv.h), its DMA into CAM_BUF_SIZE bytes allocated at boot; the stream starts only if the DMA's address
  *    and sizes read back as set. One frame, then all of it off; the frame's shape is logged (never its content) and
  *    the frame written to CAM_FRAME_FILE.
+ * The USB link's "cam macro" (from step 1, mp_cam_steps >= 2): the GC02M1 macro powered up in realme's sequence on
+ *    the JN1's LDO7 and LDO3 (mtk_cam_ldo.h), its MCLK (GPIO142) and RST (GPIO22) as step 1's, its chip ID read on
+ *    I2C8 (registers 0xF0 and 0xF1, expect 02 e0), and all of it off again in reverse. Nothing is written to the
+ *    sensor; the same checks before power-up as step 1's.
  */
 #if defined(ARM64_BOARD_CONFIG_MT6781)
 #include <stdbool.h>
@@ -75,11 +79,17 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 #define CAM_FRAME_FILE  "/private/var/root/cam-frame.raw"
 #define FRAME_WAIT_MS   100     /* for camsv3's first PASS1_DONE once its TG is on (a frame is 33 ms) */
 #define FRAME_END_MS    40
+#define MACRO_BUS       8
+#define GC02M1_ID       0x02e0  /* kd_imgsensor.h GC02M1_SENSOR_ID, at 0xF0 (high) and 0xF1 */
 #define JN1_BOOT_MS     10      /* on top of MCLK's 2 ms: Android reads the ID ~6 ms after MCLK, the Hot 20 ~13 ms */
 #define MT6781_CAM_RST_LOW      0       /* mt6781_cam.h */
 #define MT6781_CAM_RST_HIGH     1
 #define MT6781_CAM_MCLK_OFF     2
 #define MT6781_CAM_MCLK_ON      3
+#define MT6781_CAM_MACRO_RST_LOW 4
+#define MT6781_CAM_MACRO_RST_HIGH 5
+#define MT6781_CAM_MACRO_MCLK_OFF 6
+#define MT6781_CAM_MACRO_MCLK_ON 7
 
 static LCK_GRP_DECLARE(cam_grp, "mp_cam");
 static LCK_MTX_DECLARE(cam_lock, &cam_grp);
@@ -96,7 +106,7 @@ static const struct {
 } pins[] = {
 	{ 20, "rst-main" }, { 18, "rst-front" }, { 22, "rst-macro" }, { 26, "rst-depth" }, { 122, "ldo-en" },
 	{ 141, "mclk-main" }, { 140, "mclk-front" }, { 142, "mclk-macro" }, { 60, "mclk-depth" },
-	{ 148, "scl2" }, { 149, "sda2" }, { 152, "scl4" }, { 153, "sda4" },
+	{ 148, "scl2" }, { 149, "sda2" }, { 152, "scl4" }, { 153, "sda4" }, { 160, "scl8" }, { 161, "sda8" },
 };
 
 #define say(...) do { if (o < len) o += (size_t)snprintf(out + o, len - o, __VA_ARGS__); } while (0)
@@ -546,6 +556,90 @@ power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb, const struc
 	return o;
 }
 
+/*
+ * "cam macro": the GC02M1 up, its chip ID read at realme's two addresses (i2c_addr_table 0x20 and 0x6e, 8-bit), and
+ * off. Under cam_lock.
+ */
+static size_t
+macro(char *out, size_t len)
+{
+	static const uint8_t addr[2] = { 0x10, 0x37 }, reg[2] = { 0xf0, 0xf1 };
+	const struct cam_seq *q;
+	uint8_t en0, en, now = 0, id[2];
+	uint64_t t0;
+	size_t o = 0;
+	uint32_t k, a;
+	bool ok = false;
+
+	if (!ldo_rd(CAM_LDO_EN, &en0)) {
+		say("cam: macro: the LDO chip (I2C%u 0x%02x) does not answer: nothing done\n", CAM_LDO_BUS, CAM_LDO_ADDR);
+		return o;
+	}
+	if (en0 & CAM_LDO_JN1_ALL) {
+		say("cam: macro: LDO enables %#x: a camera rail is on already: nothing done\n", en0);
+		return o;
+	}
+	o += mt6781_cam_mclk_src(out, len, &ok);
+	if (!ok) {
+		say("cam: macro: nothing done\n");
+		return o;
+	}
+	for (k = 0; k < CAM_MACRO_SEQ_N; k++) {
+		q = &cam_macro_seq[k];
+		if (q->kind == CAM_SEQ_LDO &&
+		    !ldo_wr((uint8_t)CAM_LDO_OUT(q->n), (uint8_t)cam_ldo_code(q->n, q->mv), en0, &now)) {
+			say("cam: macro: LDO%u out %#x <- %#x (%u mV) reads back %#x: nothing powered up\n", q->n,
+			    CAM_LDO_OUT(q->n), cam_ldo_code(q->n, q->mv), q->mv, now);
+			return o;
+		}
+	}
+
+	t0 = mach_absolute_time();
+	en = en0;
+	o = pin(MT6781_CAM_MACRO_MCLK_OFF, out, len, o, &ok);
+	for (k = 0; k < CAM_MACRO_SEQ_N && ok; k++) {
+		q = &cam_macro_seq[k];
+		if (q->kind == CAM_SEQ_LDO) {
+			en |= CAM_LDO_BIT(q->n);
+			ok = ldo_wr(CAM_LDO_EN, en, en0, &now);
+			say("cam: macro: LDO%u on (%u mV): enables %#x%s\n", q->n, q->mv, now, ok ? "" : ": NOT AS WRITTEN");
+		} else {
+			o = pin(q->kind == CAM_SEQ_MCLK ? MT6781_CAM_MACRO_MCLK_ON : q->n ? MT6781_CAM_MACRO_RST_HIGH :
+			    MT6781_CAM_MACRO_RST_LOW, out, len, o, &ok);
+		}
+		delay_for_interval(q->ms, NSEC_PER_MSEC);
+	}
+	for (a = 0; ok && a < 2; a++) {
+		if (mapple_i2c_xfer_bus(MACRO_BUS, addr[a], &reg[0], 1, &id[0], 1) == 0 &&
+		    mapple_i2c_xfer_bus(MACRO_BUS, addr[a], &reg[1], 1, &id[1], 1) == 0) {
+			say("cam: macro: chip ID at I2C%u 0x%02x: %02x %02x (%s)\n", MACRO_BUS, addr[a], id[0], id[1],
+			    ((uint32_t)id[0] << 8 | id[1]) == GC02M1_ID ? "GC02M1" : "not the GC02M1");
+			break;
+		}
+		say("cam: macro: I2C%u 0x%02x: no answer\n", MACRO_BUS, addr[a]);
+	}
+
+	for (k = CAM_MACRO_SEQ_N; k-- > 0;) {
+		q = &cam_macro_seq[k];
+		if (q->kind == CAM_SEQ_LDO) {
+			if (en & CAM_LDO_BIT(q->n)) {
+				en &= ~CAM_LDO_BIT(q->n);
+				ok = ldo_wr(CAM_LDO_EN, en, en0, &now);
+				say("cam: macro: LDO%u off: enables %#x%s\n", q->n, now, ok ? "" : ": NOT AS WRITTEN");
+			}
+		} else {
+			o = pin(q->kind == CAM_SEQ_MCLK ? MT6781_CAM_MACRO_MCLK_OFF : MT6781_CAM_MACRO_RST_LOW, out, len, o, &ok);
+		}
+		delay_for_interval(q->ms, NSEC_PER_MSEC);
+	}
+	for (k = 0; k < 3 && !(ldo_rd(CAM_LDO_EN, &now) && now == en0); k++) {
+		(void)ldo_wr(CAM_LDO_EN, en0, en0, &now);
+	}
+	say("cam: macro: off %llu ms after power-up began: LDO enables %#x%s\n", ms_since(t0), now,
+	    now == en0 ? " (as before)" : ": NOT AS BEFORE");
+	return o;
+}
+
 /* 8 lower-case hex digits at *arg (after spaces) into *v; false otherwise. */
 static bool
 fnv_arg(const char **arg, uint32_t *v)
@@ -684,7 +778,7 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 void
 mtk_cam_link(const char *args, char *out, size_t outLen)
 {
-	bool pwr, init, stream, frame;
+	bool pwr, init, stream, frame, mac;
 
 	while (*args == ' ') {
 		args++;
@@ -693,9 +787,10 @@ mtk_cam_link(const char *args, char *out, size_t outLen)
 	init = strncmp(args, "init", 4) == 0;
 	stream = strncmp(args, "stream", 6) == 0;
 	frame = strncmp(args, "frame", 5) == 0;
-	if (steps < (frame ? 5u : stream ? 4u : init ? 3u : pwr ? 2u : 1u)) {
-		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps, pwr || init || stream || frame ? "powered" :
-		    "read");
+	mac = strncmp(args, "macro", 5) == 0;
+	if (steps < (frame ? 5u : stream ? 4u : init ? 3u : pwr || mac ? 2u : 1u)) {
+		snprintf(out, outLen, "cam: mp_cam_steps=%u: nothing %s\n", steps,
+		    pwr || init || stream || frame || mac ? "powered" : "read");
 		return;
 	}
 	lck_mtx_lock(&cam_lock);
@@ -703,6 +798,8 @@ mtk_cam_link(const char *args, char *out, size_t outLen)
 		stream_cmd(args + (frame ? 5 : 6), frame, out, outLen);
 	} else if (pwr || init) {
 		power(out, outLen, init, NULL, NULL);
+	} else if (mac) {
+		macro(out, outLen);
 	} else {
 		status(out, outLen);
 	}
