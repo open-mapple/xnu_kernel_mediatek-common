@@ -9,6 +9,9 @@
  * (MTKEINT.cpp) gives a short low pulse per report; the report's layout is
  * in MappleILIProtocol.h. A finger with no report for 150 ms is lifted.
  *
+ * As Android does at probe and resume, the firmware is sent from mtkloader's
+ * copy at start and each time the screen comes on, whatever the chip answers
+ * (after a cold power-on it can answer and never report).
  * The chip loses its firmware by itself, or keeps its ACK but never raises
  * INT again. When it answers without its ACK the firmware is sent again from
  * mtkloader's copy, as Android's driver does on resume: ICE mode with the MCU
@@ -100,6 +103,7 @@ private:
 	uint32_t dmaCRC(uint32_t start, uint32_t size);
 	void resetPulse(void);
 	bool reload(bool android);
+	void download(const char *why);
 	void resend(const char *why, bool android);
 	void edgePalmOn(void);
 
@@ -129,6 +133,7 @@ public:
 private:
 	uint64_t                fLastTry, fReloadGap, fAskedAt, fQuietFrom;
 	uint32_t                fDownMap;
+	bool                    fScreenOn;
 	uint32_t                fLastX[ILI_FINGERS], fLastY[ILI_FINGERS];
 };
 
@@ -435,6 +440,33 @@ ILI7807S::resend(const char *why, bool android)
 	}
 }
 
+/*
+ * Android's probe and resume (ili7807s_fw.c:993-1061 ili_fw_upgrade, qcom.c:1892-1899): the firmware is always sent,
+ * whatever the chip answers, with the reset pulse first; up to three tries until the CRCs match.
+ */
+void
+ILI7807S::download(const char *why)
+{
+	uint8_t rx[ILI_RX_LEN];
+	int tries = 0;
+	bool good = false;
+
+	while (!good && tries < 3) {
+		tries++;
+		good = reload(true);
+	}
+	fLastTry = mach_absolute_time();
+	fQuietFrom = fLastTry;
+	fAsked = false;
+	spiRead(rx, sizeof(rx));
+	fAlive = rx[1] == ILI_ACK;
+	IOLog("MAPPLE TOUCH: %s: firmware sent (%u %s), %s (ACK %02x)\n", why, tries, tries == 1 ? "try" : "tries",
+	    fAlive ? "answers" : "GONE", rx[1]);
+	if (fAlive) {
+		edgePalmOn();
+	}
+}
+
 /* a command, framed 0x82, length (two bytes), then 01 12 01 */
 void
 ILI7807S::edgePalmOn(void)
@@ -569,6 +601,11 @@ void
 ILI7807S::watch(void)
 {
 	liftAll(" (no report)");
+	bool on = mapple_fb_display_on();
+	if (on && !fScreenOn && fHaveFW) {
+		download("screen on");
+	}
+	fScreenOn = on;
 	if (!pinGet(fINT) && msSince(fLastIrqAt) > 250) {
 		fLowLong++;
 	}
@@ -635,9 +672,12 @@ ILI7807S::start(IOService *provider)
 	IOLog("MAPPLE TOUCH: ILI7807S on GPIO %u/%u/%u/%u, firmware %s (ACK %02x), INT %s, grid %ux%u to %ux%u%s\n",
 	    fMO, fMI, fCLK, fCS, fAlive ? "answers" : "GONE", rx[1], pinGet(fINT) ? "high" : "low",
 	    fMaxX, fMaxY, fPanelW, fPanelH, fLog ? ", mp_touchlog on" : "");
-	if (fAlive) {
+	if (fHaveFW) {
+		download("probe");
+	} else if (fAlive) {
 		edgePalmOn();
 	}
+	fScreenOn = mapple_fb_display_on();
 
 	if (!MappleHIDTouch::start(provider)) {
 		return false;
