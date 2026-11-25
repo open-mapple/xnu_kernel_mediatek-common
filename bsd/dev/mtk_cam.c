@@ -359,6 +359,17 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, PASS1_DONE at %u ms%s, TG off at %u ms; TG size "
 	    "%#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)",
 	    done, done ? "" : " (NEVER)", off_at, size, size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
+	/* camsv3's whole page, read only (as Android's own snapshots read it), its non-zero words: to set beside Android's */
+	for (t = 0, b = 0; t < 0x1000; t += 4) {
+		if (t != SV_INT_STATUS && sv_rw(NULL, false, t, &v) && v != 0) {
+			if (b % 8 == 0) {
+				say("%scam: step 4: camsv3 after:", b == 0 ? "" : "\n");
+			}
+			say(" %03x:%08x", t, v);
+			b++;
+		}
+	}
+	say("\n");
 	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
 	for (b = 0; b < 32; b++) {
 		if (nint[b]) {
