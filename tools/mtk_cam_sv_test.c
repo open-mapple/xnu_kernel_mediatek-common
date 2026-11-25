@@ -59,10 +59,10 @@ rx(void *c, bool write, uint32_t pa, uint32_t *v)
 	return true;
 }
 
-/* cam mux 5 as Android leaves it (PDAF) and as setup must leave it (cam mux 0's words but its own pixel bits, SENINF1's mux) */
+/* cam mux 5 as Android leaves it (PDAF) and as setup must leave it (cam mux 0's words, SENINF1's mux) */
 static const uint32_t mux5_addr[] = { 0x1a004434u, 0x1a004550u, 0x1a004554u, CAM_MUX_CTRL1 };
 static const uint32_t mux5_android[] = { 0x00300103u, 0x2u, 0x0bf0027cu, 0x07060104u };
-static const uint32_t mux5_image[] = { 0x002b0103u, 0x3u, 0x0c000ff0u, 0x07060004u };
+static const uint32_t mux5_image[] = { 0x002b0003u, 0x3u, 0x0c000ff0u, 0x07060004u };
 
 static int
 mux5_is(const uint32_t *want)

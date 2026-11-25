@@ -44,11 +44,6 @@
  * source; Android's values on MT6781 put the image on cam mux 0 (DT 0x2b) and the PDAF on cam mux 5 (DT 0x30).
  */
 #define CAM_MUX0_OPT            0x1a004420u     /* a word a cam mux */
-/*
- * OPT bits 9:8 pair with the TG's DBL_DATA_BUS (TG_SEN_MODE bit 1): Android runs cam mux 0 at 0 with CAM_A's TG bit 1
- * set, and cam mux 5 at 1 with camsv3's TG bit 1 clear. Cam mux 5 keeps its own, for camsv3's TG and datapath.
- */
-#define CAM_MUX_OPT_PIX         0x300u
 #define CAM_MUX0_CHK0           0x1a004500u     /* 0x10 a cam mux */
 #define CAM_MUX0_CHK1           0x1a004504u
 #define CAM_MUX0_SIZE           0x1a004508u     /* the size it measured (read only) */
@@ -166,7 +161,6 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 				return false;
 			}
 		}
-		want[0] = (want[0] & ~CAM_MUX_OPT_PIX) | (st->mux[0] & CAM_MUX_OPT_PIX);
 		want[CAM_MUX_WORDS - 1] = st->mux[CAM_MUX_WORDS - 1] & ~0xff00u;
 		st->stage = SV_MUX;
 		for (i = 0; i < CAM_MUX_WORDS; i++) {
