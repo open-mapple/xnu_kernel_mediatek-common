@@ -73,8 +73,7 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 #define STREAM_SAMPLES  7       /* 200 ms of a 30 fps stream, 33 ms apart */
 #define CAM_SV_TABLE    "/private/var/root/cam-camsv.txt"
 #define CAM_FRAME_FILE  "/private/var/root/cam-frame.raw"
-#define FRAME_WAIT_MS   100     /* for the JN1's frame count to move once camsv3's TG is on */
-#define FRAME_HALF_MS   16      /* then the TG goes off half a frame later: it stops at that frame's end */
+#define FRAME_WAIT_MS   100     /* for camsv3's first PASS1_DONE once its TG is on (a frame is 33 ms) */
 #define FRAME_END_MS    40
 #define JN1_BOOT_MS     10      /* on top of MCLK's 2 ms: Android reads the ID ~6 ms after MCLK, the Hot 20 ~13 ms */
 #define MT6781_CAM_RST_LOW      0       /* mt6781_cam.h */
@@ -285,7 +284,10 @@ sv_wait(__unused void *c, uint32_t ms)
 static const struct cam_sv_io sv_io = { NULL, sv_rw, rx_rw, sv_wait };
 static struct cam_sv_state sv_st;
 
-/* Step 4 before the stream: the buffer filled and cleaned to memory, camsv3's path, camsv3. True: the JN1 may stream. */
+/*
+ * Step 4 before the stream: the buffer filled, cleaned and invalidated, camsv3's path, camsv3. True: the JN1 may
+ * stream.
+ */
 static bool
 frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
 {
@@ -293,7 +295,7 @@ frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
 	bool ok = false;
 
 	memset((void *)cam_buf, CAM_BUF_FILL, CAM_BUF_SIZE);
-	clean_dcache64((addr64_t)cam_buf_pa, CAM_BUF_SIZE, TRUE);
+	flush_dcache64((addr64_t)cam_buf_pa, CAM_BUF_SIZE, TRUE);
 	sv_st.stage = SV_NOTHING;
 	o += mt6781_cam_sv_power(true, out + (o < len ? o : len), o < len ? len - o : 0, &ok);
 	ok = ok && cam_sv_setup(sv, &sv_io, cam_buf_pa, &sv_st, out, len, &o);
@@ -302,13 +304,15 @@ frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
 }
 
 /*
- * One frame: camsv3's TG on, the JN1's frame count watched; half a frame after it moves the TG goes off (it stops at
- * that frame's end). camsv3's interrupt status (read-clear, the kernel's on XNU) is collected throughout.
+ * One frame: camsv3's TG on (its DMA address already set), and off at its first PASS1_DONE, in the vertical blank
+ * before the next frame, so nothing overwrites the frame; off at FRAME_WAIT_MS if PASS1_DONE never comes. camsv3's
+ * interrupt status (read-clear, the kernel's on XNU) and the JN1's frame count are collected throughout.
  */
 static void
 frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 {
-	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, off_at = 0, size = 0, fbc0 = 0, fbc = 0, sof = 0, b, mux = 0;
+	uint32_t v, ints = 0, nint[32] = { 0 }, t, moved = 0, done = 0, off_at = 0, size = 0, fbc0 = 0, fbc = 0, sof = 0, b,
+	    mux = 0;
 	uint8_t fc0 = 0xff, fc = 0xff;
 	size_t o = *op;
 
@@ -316,18 +320,19 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 	(void)sv_rw(NULL, false, SV_FBC_CTL2, &fbc0);
 	v = 1;
 	(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
-	for (t = 1; t <= FRAME_WAIT_MS + FRAME_HALF_MS + FRAME_END_MS; t++) {
+	for (t = 1; t <= FRAME_WAIT_MS + FRAME_END_MS; t++) {
 		delay_for_interval(1, NSEC_PER_MSEC);
 		if (sv_rw(NULL, false, SV_INT_STATUS, &v)) {
 			ints |= v;
 			for (b = 0; b < 32; b++) {
 				nint[b] += (v >> b) & 1;
 			}
+			done = !done && (v & SV_PASS1_DONE) ? t : done;
 		}
 		if (!moved && jio->rd(jio->ctx, 0x0005, &fc, 1) && fc != fc0) {
 			moved = t;
 		}
-		if (!off_at && ((moved && t >= moved + FRAME_HALF_MS) || t == FRAME_WAIT_MS)) {
+		if (!off_at && (done || t == FRAME_WAIT_MS)) {
 			v = 0;
 			(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
 			off_at = t;
@@ -341,9 +346,9 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 	(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &sof);
 	(void)rx_rw(NULL, false, CAM_MUX0_SIZE + 5 * 0x10, &mux);
 	frame_taken = true;
-	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, TG off at %u ms; TG size %#x (%u x %u); "
-	    "FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)", off_at, size,
-	    size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
+	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, PASS1_DONE at %u ms%s, TG off at %u ms; TG size "
+	    "%#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)",
+	    done, done ? "" : " (NEVER)", off_at, size, size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
 	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
 	for (b = 0; b < 32; b++) {
 		if (nint[b]) {

@@ -25,6 +25,7 @@
 
 #define SV_MODULE_EN            0x010u
 #define SV_INT_STATUS           0x01cu
+#define SV_PASS1_DONE           (1u << 11)      /* SV_HW_PASS1_DON_ST, realme's cameraisp mt6853 cam_regs.h:172 */
 #define SV_SW_CTL               0x020u
 #define SV_TG_VF_CON            0x134u
 #define SV_TG_SIZE              0x168u
