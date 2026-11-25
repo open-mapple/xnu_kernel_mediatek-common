@@ -87,6 +87,7 @@ late(void *c)
 
 static const struct cam_jn1_io io = { NULL, wr, rd, wait_ms, late };
 static char out[4096];
+static uint32_t mode = JN1_PREVIEW;
 
 static bool
 run(void)
@@ -94,7 +95,7 @@ run(void)
 	size_t o = 0;
 
 	out[0] = 0;
-	return cam_jn1_setup(&io, out, sizeof(out), &o);
+	return cam_jn1_setup(&io, mode, out, sizeof(out), &o);
 }
 
 /* index of the n-th write (1-based) in the event list */
@@ -131,7 +132,7 @@ main(void)
 			h = cam_jn1_fnv(h, f.ev[i].reg, f.ev[i].val);
 		}
 	}
-	assert(h == JN1_FNV);
+	assert(h == 0x1cb28325u && strstr(out, "preview:"));
 
 	/* sensor_init's order: the ID read first, write 6 the soft reset, 5 ms, write 7, 10 ms, the ID again, write 8 */
 	assert(f.ev[0].kind == EV_RD && f.ev[0].reg == 0x0000 && f.ev[1].reg == 0x0001 && f.ev[2].reg == 0x0002);
@@ -220,6 +221,31 @@ main(void)
 	reset();
 	f.reg[0x0005] = 0x00;
 	assert(!run() && strstr(out, "frame count 0x0005 reads 00"));
+
+	/* hs_video: the same 315 writes in the same frame (writes 8-37 global, 38 the mode's RAM, 275 its registers) */
+	mode = JN1_HS_VIDEO;
+	reset();
+	assert(run() && strstr(out, "hs_video: 315 of 315 writes") && strstr(out, "as listed") && strstr(out, "as expected"));
+	for (i = 0, w = 0, h = 0x811c9dc5u; i < f.nev; i++) {
+		if (f.ev[i].kind == EV_WR && ++w < JN1_WRITES) {
+			assert(f.ev[i].reg != 0x0100 && (f.ev[i].reg < 0x0a00 || f.ev[i].reg > 0x0a1f));
+			h = cam_jn1_fnv(h, f.ev[i].reg, f.ev[i].val);
+		}
+	}
+	assert(h == 0xd31cbc57u);
+	assert(f.ev[at_write(38)].reg == 0x6028 && f.ev[at_write(38)].val == 0x2400);
+	assert(f.ev[at_write(275)].reg == 0x6028 && f.ev[at_write(275)].val == 0x4000);
+	assert(f.ev[at_write(281)].reg == 0x034c && f.ev[at_write(281)].val == 0x0780);
+	assert(f.ev[at_write(282)].reg == 0x034e && f.ev[at_write(282)].val == 0x0438);
+	assert(f.ev[at_write(306)].reg == 0x0340 && f.ev[at_write(306)].val == 0x0496);
+	assert(f.ev[at_write(314)].reg == 0x6226 && f.ev[at_write(314)].val == 0x0000);
+	reset();
+	f.skew = 0x0114;
+	assert(!run() && strstr(out, "0x0114 reads 0301") && strstr(out, "MISMATCH"));
+	/* a mode that isn't there: preview */
+	mode = 7;
+	reset();
+	assert(run() && strstr(out, "preview: 315 of 315"));
 
 	printf("mtk_cam_jn1: ok\n");
 	return 0;

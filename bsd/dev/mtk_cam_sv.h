@@ -2,9 +2,10 @@
  * Step 4's capture (bsd/dev/mtk_cam.c, tools/mtk_cam_sv_test.c): camsv3 (MT6781's 0x1a092000) takes the JN1's image
  * from cam mux 5 and writes one RAW10 frame into a buffer of ours. camsv3's own settings come from a table pushed to
  * the phone (the values Android's camera HAL leaves there, and its TG values for this image); the DMA's address,
- * size and line length, FBC off and cam mux 5 are set here and read back before the sensor streams. The buffer
- * holds the worst case: 4080 pixels at 2 bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address,
- * then a guard. Nothing of the frame's content is logged.
+ * size and line length, FBC off and cam mux 5 are set here and read back before the sensor streams. The frame's
+ * size is the table's TG grab window (the sensor mode's), RAW10. The buffer holds the worst case: 4080 pixels at 2
+ * bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address, then a guard. Nothing of the frame's
+ * content is logged.
  */
 #ifndef MTK_CAM_SV_H
 #define MTK_CAM_SV_H
@@ -13,10 +14,6 @@
 #include <stdint.h>
 #include "mtk_cam_rx.h"
 
-#define CAM_SV_LINE             5100u           /* 4080 pixels of RAW10 */
-#define CAM_SV_STRIDE           5104u
-#define CAM_SV_LINES            3072u
-#define CAM_SV_FRAME            (CAM_SV_STRIDE * CAM_SV_LINES)
 #define CAM_BUF_FRAME_AREA      (24u << 20)     /* >= 8160 x 3072, the longest line the TG can pass at 2 bytes a pixel */
 #define CAM_BUF_SLOT            CAM_BUF_FRAME_AREA
 #define CAM_BUF_SLOT_LEN        4096u
@@ -28,6 +25,8 @@
 #define SV_PASS1_DONE           (1u << 11)      /* SV_HW_PASS1_DON_ST, realme's cameraisp mt6853 cam_regs.h:172 */
 #define SV_SW_CTL               0x020u
 #define SV_TG_VF_CON            0x134u
+#define SV_TG_GRAB_PXL          0x138u          /* end << 16 | start, end exclusive */
+#define SV_TG_GRAB_LIN          0x13cu
 #define SV_TG_SIZE              0x168u
 #define SV_DMA_SOF_RSTSTAT      0x400u
 #define SV_IMGO_BASE            0x420u
@@ -74,7 +73,36 @@ cam_sv_ours(uint32_t off)
 	       off == SV_FBC_CTL1 || off == SV_TG_VF_CON || off == SV_SW_CTL;
 }
 
-/* NULL when t is camsv3's table: W lines only, offsets inside camsv3, MODULE_EN and the stride's line among them, none of ours. */
+/* The frame in the buffer: bytes a line (RAW10), the DMA's stride (16-byte aligned), lines. */
+struct cam_sv_geom {
+	uint32_t line, stride, lines;
+};
+
+/* From the table's grab window; false without one, or one that isn't whole RAW10 groups or doesn't fit 4080 x 3072. */
+static inline bool
+cam_sv_geom(const struct cam_rx_tbl *tb, struct cam_sv_geom *g)
+{
+	uint32_t px = 0, ln = 0;
+
+	for (uint32_t i = 0; i < tb->nw; i++) {
+		uint32_t end = tb->val[i] >> 16, start = tb->val[i] & 0xffff;
+
+		if (tb->addr[i] == SV_TG_GRAB_PXL) {
+			px = end > start ? end - start : 0;
+		} else if (tb->addr[i] == SV_TG_GRAB_LIN) {
+			ln = end > start ? end - start : 0;
+		}
+	}
+	g->line = px * 10 / 8;
+	g->stride = (g->line + 15) & ~15u;
+	g->lines = ln;
+	return px != 0 && px % 4 == 0 && px <= 4080 && ln != 0 && ln <= 3072;
+}
+
+/*
+ * NULL when t is camsv3's table: W lines only, offsets inside camsv3, MODULE_EN, the stride's line and a grab window
+ * (cam_sv_geom) among them, none of ours.
+ */
 static inline const char *
 cam_sv_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
 {
@@ -95,6 +123,11 @@ cam_sv_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
 	}
 	if (why == NULL && (!module_en || !stride)) {
 		why = "no MODULE_EN or stride line";
+	}
+	if (why == NULL) {
+		struct cam_sv_geom g;
+
+		why = cam_sv_geom(tb, &g) ? NULL : "no grab window of whole RAW10 groups within 4080 x 3072";
 	}
 	return why;
 }
@@ -143,8 +176,13 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 {
 	uint32_t v, back, module_en = 0, stride = 0, i, bad = 0;
 	uint64_t slot = buf_pa + CAM_BUF_SLOT;
+	struct cam_sv_geom g;
 
 	st->stage = SV_NOTHING;
+	if (!cam_sv_geom(tb, &g)) {
+		CAM_SV_SAY("cam: step 4: the table has no usable grab window\n");
+		return false;
+	}
 	if ((buf_pa & 0xfff) || buf_pa + CAM_BUF_SIZE > (1ull << 32)) {
 		CAM_SV_SAY("cam: step 4: buffer at %#llx: not page-aligned below 4 GB\n", (unsigned long long)buf_pa);
 		return false;
@@ -198,8 +236,8 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 			uint32_t off, val;
 		} ours[] = {
 			{ SV_IMGO_BASE, (uint32_t)buf_pa }, { SV_DMA2_BASE, (uint32_t)slot },
-			{ SV_IMGO_XSIZE, CAM_SV_LINE - 1 }, { SV_IMGO_YSIZE, CAM_SV_LINES - 1 },
-			{ SV_IMGO_STRIDE, (stride & 0xffff0000u) | CAM_SV_STRIDE }, { SV_FBC_CTL1, 0 },
+			{ SV_IMGO_XSIZE, g.line - 1 }, { SV_IMGO_YSIZE, g.lines - 1 },
+			{ SV_IMGO_STRIDE, (stride & 0xffff0000u) | g.stride }, { SV_FBC_CTL1, 0 },
 			{ SV_MODULE_EN, module_en },
 		};
 
@@ -219,8 +257,8 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 		    io->sv(io->ctx, false, SV_IMGO_XSIZE, &x) && io->sv(io->ctx, false, SV_IMGO_YSIZE, &y) &&
 		    io->sv(io->ctx, false, SV_IMGO_STRIDE, &s);
 
-		ok = ok && base == (uint32_t)buf_pa && dma2 == (uint32_t)slot && x + 1 == CAM_SV_LINE &&
-		    y + 1 == CAM_SV_LINES && (s & 0xffff) == CAM_SV_STRIDE && bad == 0;
+		ok = ok && base == (uint32_t)buf_pa && dma2 == (uint32_t)slot && x + 1 == g.line &&
+		    y + 1 == g.lines && (s & 0xffff) == g.stride && bad == 0;
 		ok = ok && (uint64_t)(y + 1) * (s & 0xffff) <= CAM_BUF_FRAME_AREA && (s & 0xffff) >= x + 1;
 		CAM_SV_SAY("cam: step 4: DMA base %#x (buffer %#llx), line %u bytes, stride %u, %u lines = %u bytes in a "
 		    "%u-byte frame area; second address %#x (slot %#llx, %u bytes): %s\n", base, (unsigned long long)buf_pa,
@@ -256,13 +294,13 @@ struct cam_sv_shape {
 };
 
 static inline void
-cam_sv_analyse(const uint8_t *b, struct cam_sv_shape *s)
+cam_sv_analyse(const uint8_t *b, const struct cam_sv_geom *g, struct cam_sv_shape *s)
 {
 	uint32_t y, x, n;
 
 	*s = (struct cam_sv_shape){ 0, 0, 0, 0xffffffffu, 0, 0, 0, 0 };
-	for (y = 0; y < CAM_SV_LINES; y++) {
-		for (x = CAM_SV_STRIDE; x > 0 && b[(size_t)y * CAM_SV_STRIDE + x - 1] == CAM_BUF_FILL; x--) {
+	for (y = 0; y < g->lines; y++) {
+		for (x = g->stride; x > 0 && b[(size_t)y * g->stride + x - 1] == CAM_BUF_FILL; x--) {
 		}
 		if (x == 0) {
 			continue;
@@ -274,7 +312,7 @@ cam_sv_analyse(const uint8_t *b, struct cam_sv_shape *s)
 		s->max = x > s->max ? x : s->max;
 	}
 	s->min = s->lines ? s->min : 0;
-	for (n = CAM_SV_FRAME; n < CAM_BUF_FRAME_AREA; n++) {
+	for (n = g->stride * g->lines; n < CAM_BUF_FRAME_AREA; n++) {
 		s->beyond += b[n] != CAM_BUF_FILL;
 	}
 	for (n = CAM_BUF_SLOT; n < CAM_BUF_SLOT + CAM_BUF_SLOT_LEN; n++) {

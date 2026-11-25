@@ -85,12 +85,12 @@ wait_ms(void *c, uint32_t ms)
 static const struct cam_sv_io io = { NULL, sv, rx, wait_ms };
 static char text[CAM_RX_MAX * 20 + 1], out[16384];
 
-/* a made-up camsv3 table: two settings, the stride's line, MODULE_EN last */
+/* a made-up camsv3 table: two settings, the grab window (4080 x 3072), the stride's line, MODULE_EN last */
 static size_t
 made_up(const char *extra)
 {
-	return (size_t)snprintf(text, sizeof(text), "W 00000018 00000011\nW 00000130 00000003\nW 00000438 08070280\n%s"
-	           "W 00000010 40000015\n", extra);
+	return (size_t)snprintf(text, sizeof(text), "W 00000018 00000011\nW 00000130 00000003\nW 00000138 0ff00000\n"
+	           "W 0000013c 0c000000\nW 00000438 08070280\n%s" "W 00000010 40000015\n", extra);
 }
 
 static uint32_t
@@ -125,6 +125,7 @@ main(int argc, char **argv)
 	struct cam_rx_tbl tb;
 	struct cam_sv_state st;
 	struct cam_sv_shape sh;
+	struct cam_sv_geom g;
 	const uint64_t pa = 0x80000000;
 	uint8_t *buf = malloc(CAM_BUF_SIZE);
 	size_t n, o;
@@ -133,7 +134,8 @@ main(int argc, char **argv)
 	assert(buf != NULL);
 	/* the table's rules */
 	n = made_up("");
-	assert(cam_sv_parse(text, n, &tb) == NULL && tb.n == 4);
+	assert(cam_sv_parse(text, n, &tb) == NULL && tb.n == 6);
+	assert(cam_sv_geom(&tb, &g) && g.line == 5100 && g.stride == 5104 && g.lines == 3072);
 	n = made_up("W 00000420 12345000\n");
 	assert(strcmp(cam_sv_parse(text, n, &tb), "a register this code sets itself") == 0);
 	n = made_up("W 00000a00 00008c00\n");
@@ -144,10 +146,25 @@ main(int argc, char **argv)
 	assert(cam_sv_parse(text, n, &tb) != NULL);
 	n = (size_t)snprintf(text, sizeof(text), "W 00000018 00000011\nW 00000438 08070280\n");
 	assert(strcmp(cam_sv_parse(text, n, &tb), "no MODULE_EN or stride line") == 0);
+	n = (size_t)snprintf(text, sizeof(text), "W 00000138 0ff00000\nW 00000438 08070280\nW 00000010 40000015\n");
+	assert(strcmp(cam_sv_parse(text, n, &tb), "no grab window of whole RAW10 groups within 4080 x 3072") == 0);
+	n = (size_t)snprintf(text, sizeof(text), "W 00000138 0ff20000\nW 0000013c 0c000000\nW 00000438 08070280\n"
+	    "W 00000010 40000015\n");
+	assert(cam_sv_parse(text, n, &tb) != NULL);         /* 4082 pixels: past 4080, not whole groups */
+	/* hs_video's window: 1920 x 1080 */
+	n = (size_t)snprintf(text, sizeof(text), "W 00000138 07800000\nW 0000013c 04380000\nW 00000438 08070280\n"
+	    "W 00000010 40000015\n");
+	assert(cam_sv_parse(text, n, &tb) == NULL && cam_sv_geom(&tb, &g) && g.line == 2400 && g.stride == 2400 &&
+	    g.lines == 1080);
+	reset_fake();
+	o = 0;
+	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && strstr(out, "as set: the sensor may stream"));
+	assert(f.reg[SV_IMGO_XSIZE / 4] == 2399 && f.reg[SV_IMGO_YSIZE / 4] == 1079 && f.reg[SV_IMGO_STRIDE / 4] == 0x08070960);
+	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
 
 	/* before the stream: mux, reset, the table (MODULE_EN held back), ours, MODULE_EN; then the read-backs */
 	n = made_up("");
-	assert(cam_sv_parse(text, n, &tb) == NULL);
+	assert(cam_sv_parse(text, n, &tb) == NULL && cam_sv_geom(&tb, &g));
 	reset_fake();
 	o = 0;
 	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && strstr(out, "as set: the sensor may stream"));
@@ -170,10 +187,10 @@ main(int argc, char **argv)
 		assert(at(SV_SW_CTL, 1, r + 1) < t1);   /* SW_RST and back to 0 before the table */
 	}
 	assert(f.reg[SV_IMGO_BASE / 4] == 0x80000000 && f.reg[SV_DMA2_BASE / 4] == 0x80000000 + CAM_BUF_SLOT);
-	assert(f.reg[SV_IMGO_XSIZE / 4] == CAM_SV_LINE - 1 && f.reg[SV_IMGO_YSIZE / 4] == CAM_SV_LINES - 1);
+	assert(f.reg[SV_IMGO_XSIZE / 4] == g.line - 1 && f.reg[SV_IMGO_YSIZE / 4] == g.lines - 1);
 	assert(f.reg[SV_IMGO_STRIDE / 4] == 0x080713f0 && f.reg[SV_FBC_CTL1 / 4] == 0 && f.reg[0x018 / 4] == 0x11);
 	assert(f.reg[SV_MODULE_EN / 4] == 0x40000015 && f.reg[SV_TG_VF_CON / 4] == 0);
-	assert((uint64_t)CAM_SV_LINES * CAM_SV_STRIDE <= CAM_BUF_FRAME_AREA && 8160u * CAM_SV_LINES <= CAM_BUF_FRAME_AREA);
+	assert((uint64_t)3072 * 5104 <= CAM_BUF_FRAME_AREA && 8160u * 3072 <= CAM_BUF_FRAME_AREA);
 	assert(CAM_BUF_SLOT + CAM_BUF_SLOT_LEN < CAM_BUF_SIZE);
 
 	/* teardown: TG off, MODULE_EN and FBC back, reset, the mux back */
@@ -229,29 +246,29 @@ main(int argc, char **argv)
 
 	/* the frame's shape: a RAW10 frame */
 	memset(buf, CAM_BUF_FILL, CAM_BUF_SIZE);
-	for (y = 0; y < CAM_SV_LINES; y++) {
-		memset(buf + (size_t)y * CAM_SV_STRIDE, 0x10, CAM_SV_LINE);
+	for (y = 0; y < g.lines; y++) {
+		memset(buf + (size_t)y * g.stride, 0x10, g.line);
 	}
-	cam_sv_analyse(buf, &sh);
+	cam_sv_analyse(buf, &g, &sh);
 	assert(sh.lines == 3072 && sh.first == 0 && sh.last == 3071 && sh.min == 5100 && sh.max == 5100);
 	assert(sh.beyond == 0 && sh.slot == 0 && sh.guard == 0);
 	/* 8-bit lines, half a frame, a header in the slot */
 	memset(buf, CAM_BUF_FILL, CAM_BUF_SIZE);
 	for (y = 0; y < 1536; y++) {
-		memset(buf + (size_t)y * CAM_SV_STRIDE, 0x20, 4080);
+		memset(buf + (size_t)y * g.stride, 0x20, 4080);
 	}
 	memset(buf + CAM_BUF_SLOT, 0, 64);
-	cam_sv_analyse(buf, &sh);
+	cam_sv_analyse(buf, &g, &sh);
 	assert(sh.lines == 1536 && sh.last == 1535 && sh.min == 4080 && sh.max == 4080 && sh.slot == 64 && sh.guard == 0);
 	/* 16-bit lines packed back to back: past the frame, inside the frame area */
 	memset(buf, CAM_BUF_FILL, CAM_BUF_SIZE);
-	memset(buf, 0x30, 8160u * CAM_SV_LINES);
-	cam_sv_analyse(buf, &sh);
-	assert(sh.lines == 3072 && sh.max == CAM_SV_STRIDE && sh.beyond == 8160u * CAM_SV_LINES - CAM_SV_FRAME);
+	memset(buf, 0x30, 8160u * g.lines);
+	cam_sv_analyse(buf, &g, &sh);
+	assert(sh.lines == 3072 && sh.max == g.stride && sh.beyond == 8160u * g.lines - g.stride * g.lines);
 	assert(sh.guard == 0);
 	/* something past the slot */
 	buf[CAM_BUF_SIZE - 1] = 0;
-	cam_sv_analyse(buf, &sh);
+	cam_sv_analyse(buf, &g, &sh);
 	assert(sh.guard == 1);
 	free(buf);
 

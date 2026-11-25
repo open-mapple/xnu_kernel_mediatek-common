@@ -14,8 +14,8 @@
  *    always runs, whatever failed; power-up gives up after UP_MS, and every I2C transfer ends within 100 ms
  *    (MTKI2C), so all is off within 5 s of the first step.
  * 2  only on the USB link's "cam init": step 1's power-up, then, 12 ms after MCLK, the JN1 set up for its preview
- *    mode as realme's driver sets it (mtk_cam_jn1.h; streaming stays off) and its registers read back; then step
- *    1's off. Nothing is written to the sensor unless its ID reads 38 e1, and nothing more after the first write it
+ *    mode (or with mp_cam_mode=hs its hs_video mode, 1920x1080) as realme's driver sets it (mtk_cam_jn1.h;
+ *    streaming stays off) and its registers read back; then step 1's off. Nothing is written to the sensor unless its ID reads 38 e1, and nothing more after the first write it
  *    doesn't answer or that comes past UP_MS.
  * 3  only on the USB link's "cam stream FNV": steps 1 and 2, then the CSI-2 receiver powered (CAM and CSI domains,
  *    SENINF's gate: osfmk/arm64/mt6781_cam.c) and set up from the table in CAM_RX_TABLE (mtk_cam_rx.h) if it hashes
@@ -94,7 +94,7 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 
 static LCK_GRP_DECLARE(cam_grp, "mp_cam");
 static LCK_MTX_DECLARE(cam_lock, &cam_grp);
-static uint32_t steps;
+static uint32_t steps, jn1_mode = JN1_PREVIEW;
 static char boot_line[2048];
 static vm_offset_t cam_buf;     /* step 4's DMA buffer, allocated at boot with mp_cam_steps >= 5, never freed */
 static uint64_t cam_buf_pa;
@@ -557,7 +557,7 @@ power(char *out, size_t len, bool init, const struct cam_rx_tbl *tb, const struc
 		(void)jn1_id("step 1, 2 ms after MCLK", out, len, &o);
 		delay_for_interval(JN1_BOOT_MS, NSEC_PER_MSEC);
 		(void)jn1_id("step 1, 12 ms after MCLK", out, len, &o);
-		if ((init || tb != NULL) && cam_jn1_setup(&io, out, len, &o) && tb != NULL) {
+		if ((init || tb != NULL) && cam_jn1_setup(&io, jn1_mode, out, len, &o) && tb != NULL) {
 			rx_stream(tb, sv, &io, out, len, &o);
 		}
 	}
@@ -713,9 +713,9 @@ load_table(const char *path, uint32_t want, struct cam_rx_tbl *tb,
 	return parse(text, n, tb);
 }
 
-/* The frame, written for `pull` (5104 x 3072 bytes: line pitch 5104, 5100 of them the line). */
+/* The frame, written for `pull`: lines x stride bytes, each line's first line bytes the image. */
 static int
-frame_write(void)
+frame_write(const struct cam_sv_geom *g)
 {
 	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
@@ -725,7 +725,7 @@ frame_write(void)
 	    ctx)) != 0) {
 		return err;
 	}
-	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)cam_buf, (int)CAM_SV_FRAME, 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
+	err = vn_rdwr(UIO_WRITE, vp, (caddr_t)cam_buf, (int)(g->stride * g->lines), 0, UIO_SYSSPACE, IO_NOAUTH | IO_UNIT,
 	    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 	vnode_close(vp, FWRITE, ctx);
 	return err ? err : resid ? EIO : 0;
@@ -742,6 +742,7 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 	static char text[CAM_RX_MAX * 20 + 1], full[32768];
 	static struct cam_rx_tbl tb, sv;
 	struct cam_sv_shape sh;
+	struct cam_sv_geom g = { 0, 0, 0 };
 	const char *why, *line, *nl;
 	uint32_t want = 0, want_sv = 0, i;
 	size_t n, o;
@@ -773,18 +774,20 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 	o = (size_t)snprintf(full, sizeof(full), "cam: step 3: table %s: %u writes, %u reads, FNV %08x\n", CAM_RX_TABLE,
 	    tb.nw, tb.n - tb.nw, want);
 	if (frame) {
-		o += (size_t)snprintf(full + o, sizeof(full) - o, "cam: step 4: table %s: %u writes, FNV %08x; buffer %#llx, "
-		    "%u bytes\n", CAM_SV_TABLE, sv.nw, want_sv, (unsigned long long)cam_buf_pa, CAM_BUF_SIZE);
+		(void)cam_sv_geom(&sv, &g);
+		o += (size_t)snprintf(full + o, sizeof(full) - o, "cam: step 4: table %s: %u writes, FNV %08x; frame %u lines "
+		    "of %u bytes, stride %u; buffer %#llx, %u bytes\n", CAM_SV_TABLE, sv.nw, want_sv, g.lines, g.line, g.stride,
+		    (unsigned long long)cam_buf_pa, CAM_BUF_SIZE);
 	}
 	frame_taken = false;
 	o += power(full + o, sizeof(full) - o, true, &tb, frame ? &sv : NULL);
 	if (frame && frame_taken && o < sizeof(full)) {
 		flush_dcache64((addr64_t)cam_buf_pa, CAM_BUF_SIZE, TRUE);
-		cam_sv_analyse((const uint8_t *)cam_buf, &sh);
-		err = frame_write();
+		cam_sv_analyse((const uint8_t *)cam_buf, &g, &sh);
+		err = frame_write(&g);
 		o += (size_t)snprintf(full + o, sizeof(full) - o, "cam: step 4: frame: %u lines with data (%u to %u), %u to %u "
 		    "bytes a line (a RAW10 line is %u); %u bytes changed past the frame, %u in the second DMA's slot, %u in "
-		    "the guard%s; %s: %s\n", sh.lines, sh.first, sh.last, sh.min, sh.max, CAM_SV_LINE, sh.beyond, sh.slot,
+		    "the guard%s; %s: %s\n", sh.lines, sh.first, sh.last, sh.min, sh.max, g.line, sh.beyond, sh.slot,
 		    sh.guard, sh.guard ? " (WRITTEN PAST THE SLOT)" : "", CAM_FRAME_FILE, err ? "NOT WRITTEN" : "written");
 	}
 	for (line = full; *line != 0; line = nl + 1) {
@@ -858,9 +861,12 @@ mtk_cam_start(void)
 {
 	thread_t t;
 	uint32_t record = 1;
+	char mode[16] = "";
 
 	(void)PE_parse_boot_argn("mp_bootrec", &record, sizeof(record));
 	(void)PE_parse_boot_argn("mp_cam_steps", &steps, sizeof(steps));
+	(void)PE_parse_boot_argn("mp_cam_mode", mode, sizeof(mode));
+	jn1_mode = strcmp(mode, "hs") == 0 ? JN1_HS_VIDEO : JN1_PREVIEW;
 	if (record == 0) {
 		steps = 0;
 	}
@@ -868,7 +874,8 @@ mtk_cam_start(void)
 		printf("cam: mp_cam_steps=%u: only steps 0 to 4 are there, taken as 5\n", steps);
 		steps = 5;
 	}
-	printf("cam: mp_cam_steps=%u%s\n", steps, record == 0 ? " (safe boot)" : "");
+	printf("cam: mp_cam_steps=%u%s, JN1 mode %s\n", steps, record == 0 ? " (safe boot)" : "",
+	    cam_jn1_modes[jn1_mode].name);
 	if (steps >= 5) {
 		/* below 4 GB: camsv3's DMA gets physical addresses with ADDR_BIT32 cleared */
 		if (kmem_alloc_contig(kernel_map, &cam_buf, CAM_BUF_SIZE, PAGE_MASK, (ppnum_t)(atop_64(1ULL << 32) - 1), 0,
