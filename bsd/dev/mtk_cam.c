@@ -62,6 +62,7 @@ extern size_t mt6781_cam_mclk_src(char *out, size_t len, bool *ok);
 extern size_t mt6781_cam_pin(int op, char *out, size_t len, bool *ok);
 extern size_t mt6781_cam_rx_power(bool on, char *out, size_t len, bool *ok);
 extern bool mt6781_cam_rx_allowed_pa(uint32_t pa);
+extern size_t mt6781_cam_sv_dump(char *out, size_t len);
 extern bool mt6781_cam_rx_rw(bool write, uint32_t pa, uint32_t *v);
 extern size_t mt6781_cam_sv_power(bool on, char *out, size_t len, bool *ok);
 extern bool mt6781_cam_sv_rw(bool write, uint32_t off, uint32_t *v);
@@ -318,6 +319,32 @@ frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
  * before the next frame, so nothing overwrites the frame; off at FRAME_WAIT_MS if PASS1_DONE never comes. camsv3's
  * interrupt status (read-clear, the kernel's on XNU) and the JN1's frame count are collected throughout.
  */
+/*
+ * At the TG's end (PASS1_DONE or its timeout), read only: camsv3's whole page (as Android's own snapshots read it;
+ * not its read-clear interrupt status) and its path's SMI blocks (mt6781_cam_sv_dump), their non-zero words, to set
+ * beside Android's.
+ */
+static void
+frame_dump(uint32_t at, char *out, size_t len, size_t *op)
+{
+	size_t o = *op;
+	uint32_t off, v, k = 0;
+
+	say("cam: step 4: dump at %u ms\n", at);
+	for (off = 0; off < 0x1000; off += 4) {
+		if (off != SV_INT_STATUS && sv_rw(NULL, false, off, &v) && v != 0) {
+			if (k % 8 == 0) {
+				say("%scam: step 4: camsv3:", k == 0 ? "" : "\n");
+			}
+			say(" %03x:%08x", off, v);
+			k++;
+		}
+	}
+	say("\n");
+	o += mt6781_cam_sv_dump(out + (o < len ? o : len), o < len ? len - o : 0);
+	*op = o;
+}
+
 static void
 frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 {
@@ -346,6 +373,7 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 			v = 0;
 			(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
 			off_at = t;
+			frame_dump(t, out, len, &o);
 		}
 		if (off_at && t >= off_at + FRAME_END_MS) {
 			break;
@@ -359,17 +387,6 @@ frame_capture(const struct cam_jn1_io *jio, char *out, size_t len, size_t *op)
 	say("cam: step 4: TG on; the JN1's frame count moved at %u ms%s, PASS1_DONE at %u ms%s, TG off at %u ms; TG size "
 	    "%#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)",
 	    done, done ? "" : " (NEVER)", off_at, size, size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
-	/* camsv3's whole page, read only (as Android's own snapshots read it), its non-zero words: to set beside Android's */
-	for (t = 0, b = 0; t < 0x1000; t += 4) {
-		if (t != SV_INT_STATUS && sv_rw(NULL, false, t, &v) && v != 0) {
-			if (b % 8 == 0) {
-				say("%scam: step 4: camsv3 after:", b == 0 ? "" : "\n");
-			}
-			say(" %03x:%08x", t, v);
-			b++;
-		}
-	}
-	say("\n");
 	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
 	for (b = 0; b < 32; b++) {
 		if (nint[b]) {
@@ -722,7 +739,7 @@ frame_write(void)
 static void
 stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 {
-	static char text[CAM_RX_MAX * 20 + 1], full[16384];
+	static char text[CAM_RX_MAX * 20 + 1], full[32768];
 	static struct cam_rx_tbl tb, sv;
 	struct cam_sv_shape sh;
 	const char *why, *line, *nl;
