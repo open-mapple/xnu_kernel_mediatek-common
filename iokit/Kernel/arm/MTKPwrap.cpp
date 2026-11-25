@@ -27,6 +27,7 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
+#include <pexpert/pexpert.h>
 
 #include "MT6358PMIC.h"
 #include "MT6358PowerOff.h"
@@ -110,6 +111,27 @@ MTKPwrap::start(IOService *provider)
 	mt6631_wifi_reserve();
 	gMapplePwrap = this;
 	mt6781_cpufreq_start();
+	{
+		/*
+		 * mp_haptics_ol=1: /product/haptics says open loop (closed-loop 0). The tree's closed-loop actuator wants the
+		 * factory calibration an iPhone keeps in syscfg (CLCL); without it iOS 18 renders UI feedback as silence.
+		 */
+		uint32_t ol = 0;
+		IORegistryEntry * haptics;
+
+		if (PE_parse_boot_argn("mp_haptics_ol", &ol, sizeof(ol)) && ol != 0 &&
+		    (haptics = IORegistryEntry::fromPath("/product/haptics", gIODTPlane)) != NULL) {
+			uint32_t zero = 0;
+			OSData * value = OSData::withBytes(&zero, sizeof(zero));
+
+			if (value != NULL) {
+				haptics->setProperty("closed-loop", value);
+				value->release();
+			}
+			haptics->release();
+			IOLog("PWRAP: mp_haptics_ol=1: /product/haptics closed-loop 0\n");
+		}
+	}
 	mtk_audio_start();
 	mtk_scp_start();
 	mtk_cam_start();
