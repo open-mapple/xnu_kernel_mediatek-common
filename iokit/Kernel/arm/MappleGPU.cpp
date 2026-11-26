@@ -46,6 +46,7 @@
 #include <sys/proc.h>
 
 #include "MappleGPU.h"
+#include "MappleGPUSched.h"
 #include "MT6358PMIC.h"
 #include "MappleSurface.h"
 
@@ -488,6 +489,7 @@ MappleGPUVM::create(MappleGPUAccelerator *g)
 	vm->asSlot = -1;
 	vm->pid = proc_selfpid();
 	proc_selfname(vm->proc, sizeof(vm->proc));
+	vm->schedClass = mapple_gpu_sched_class(vm->proc);
 	g->vmLink(vm);
 	vm->fPool = OSArray::withCapacity(4);
 	vm->fRangeCap = 64;
@@ -992,6 +994,15 @@ MappleGPUAccelerator::start(IOService *provider)
 	flag = 0;
 	PE_parse_boot_argn("mp_gpu_inflight", &flag, sizeof(flag));
 	fInflightLimit = flag < 0 ? 0 : (uint32_t)flag;
+	flag = 0;
+	PE_parse_boot_argn("mp_gpu_sched", &flag, sizeof(flag));
+	fSched = flag != 0;
+	if (fSched) {
+		fPriorityInherit = true;
+		if (fInflightLimit == 0) {
+			fInflightLimit = 2;
+		}
+	}
 	flag = 0;
 	PE_parse_boot_argn("mp_gpu_inuse", &flag, sizeof(flag));
 	fSurfaceInUse = flag != 0;
@@ -2509,7 +2520,8 @@ MappleGPUAccelerator::submit(MappleGPUVM *vm, uint64_t jc, uint32_t requirements
 	}
 	vm->jobTail = job;
 	vm->seqUpdate();
-	if (fPriorityInherit && deps != NULL && strcmp(vm->proc, "backboardd") == 0) {
+	if (fPriorityInherit && deps != NULL &&
+	    (fSched ? vm->schedClass == MAPPLE_GPU_COMPOSITOR : strcmp(vm->proc, "backboardd") == 0)) {
 		for (unsigned int i = 0; i < deps->getCount(); i++) {
 			boostFence((MappleGPUFence *)deps->getObject(i), 0);
 		}
@@ -2696,6 +2708,9 @@ MappleGPUAccelerator::unlinkQueued(uint32_t slot, MappleGPUJob *job, MappleGPUJo
 MappleGPUJob *
 MappleGPUAccelerator::nextStartable(uint32_t slot, bool forArm)
 {
+	if (fSched) {
+		return nextStartableSched(slot, forArm);
+	}
 	/*
 	 * The compositor first (mp_gpu_prio): a busy client (an animated poster's jobs run ~10 ms each) queued seconds
 	 * of work ahead of backboardd, whose frames then waited behind all of it. Its ready jobs start next instead;
@@ -2755,6 +2770,77 @@ MappleGPUAccelerator::boostFence(MappleGPUFence *f, uint32_t depth)
 	}
 }
 
+/*
+ * Gated: kick (forArm false): every dependency signalled. fastArm (forArm true): every unsignalled dependency a running
+ * job, the slots to wait for in *wait.
+ */
+bool
+MappleGPUAccelerator::startable(MappleGPUJob *job, uint32_t slot, bool forArm, uint32_t *wait)
+{
+	*wait = (forArm && fRunning[slot] != NULL) ? 1u << slot : 0;
+	for (unsigned int i = 0; job->deps != NULL && i < job->deps->getCount(); i++) {
+		MappleGPUFence *f = (MappleGPUFence *)job->deps->getObject(i);
+		if (f->signalled) {
+			continue;
+		}
+		if (forArm && fRunning[0] != NULL && f == fRunning[0]->fence) {
+			*wait |= 1;
+		} else if (forArm && fRunning[1] != NULL && f == fRunning[1]->fence) {
+			*wait |= 2;
+		} else {
+			return false;
+		}
+	}
+	return !forArm || *wait != 0;   /* armed with nothing to wait for: ready now, kick's business */
+}
+
+/*
+ * Gated, mp_gpu_sched: of each connection's first job in the slot's queue (its later ones wait for it), the best
+ * startable one by mapple_gpu_sched_better; a job a compositor job waits for (mp_gpu_pi boost) counts as compositor.
+ */
+MappleGPUJob *
+MappleGPUAccelerator::nextStartableSched(uint32_t slot, bool forArm)
+{
+	MappleGPUVM *seen[32];
+	uint32_t n = 0, bestWait = 0;
+	MappleGPUJob *best = NULL, *bestPrev = NULL, *prev = NULL;
+	struct mapple_gpu_cand bc = { 0, 0 };
+	for (MappleGPUJob *job = fQueue[slot]; job != NULL; prev = job, job = job->next) {
+		if (vmListed(seen, n, job->vm)) {
+			continue;
+		}
+		if (n == sizeof(seen) / sizeof(seen[0])) {
+			break;
+		}
+		seen[n++] = job->vm;
+		uint32_t wait;
+		if (!startable(job, slot, forArm, &wait)) {
+			continue;
+		}
+		struct mapple_gpu_cand c = {
+			job->vm->schedClass == MAPPLE_GPU_COMPOSITOR || job->seq <= job->vm->boostSeq ? MAPPLE_GPU_COMPOSITOR :
+			    MAPPLE_GPU_CLIENT, job->vm->served };
+		if (best == NULL || mapple_gpu_sched_better(&c, &bc)) {
+			best = job;
+			bestPrev = prev;
+			bestWait = wait;
+			bc = c;
+		}
+	}
+	if (best == NULL || !asBind(best->vm)) {
+		return NULL;
+	}
+	if (forArm) {
+		fArmWait = bestWait;
+	} else {
+		if (bestPrev != NULL) {
+			fSchedPicks++;
+		}
+		unlinkQueued(slot, best, bestPrev);
+	}
+	return best;
+}
+
 MappleGPUJob *
 MappleGPUAccelerator::nextStartableOf(uint32_t slot, bool forArm, uint8_t filter)
 {
@@ -2766,24 +2852,8 @@ MappleGPUAccelerator::nextStartableOf(uint32_t slot, bool forArm, uint8_t filter
 		    (filter == 2 && job->seq > job->vm->boostSeq)) {
 			continue;
 		}
-		bool ok = true;
-		uint32_t wait = (forArm && fRunning[slot] != NULL) ? 1u << slot : 0;
-		for (unsigned int i = 0; ok && job->deps != NULL && i < job->deps->getCount(); i++) {
-			MappleGPUFence *f = (MappleGPUFence *)job->deps->getObject(i);
-			if (f->signalled) {
-				continue;
-			}
-			if (forArm && fRunning[0] != NULL && f == fRunning[0]->fence) {
-				wait |= 1;
-			} else if (forArm && fRunning[1] != NULL && f == fRunning[1]->fence) {
-				wait |= 2;
-			} else {
-				ok = false;
-			}
-		}
-		if (ok && forArm && wait == 0) {
-			ok = false;             /* ready now: kick's business (its AS could not be bound) */
-		}
+		uint32_t wait;
+		bool ok = startable(job, slot, forArm, &wait);
 		if (ok && asBind(job->vm)) {
 			if (prev != NULL) {
 				fQueueBypass++;
@@ -2852,6 +2922,7 @@ MappleGPUAccelerator::jobStarted(uint32_t slot, MappleGPUJob *job, uint64_t at, 
 		job->vm->queueMaxAbs = MAX(job->vm->queueMaxAbs, at - job->submitAt);
 	}
 	job->vm->jobsStarted++;
+	job->vm->served = ++fServed;
 	job->startMs = nowMs();
 	job->startAt = at;
 	fJobs++;
@@ -3875,7 +3946,8 @@ MappleGPUAccelerator::throttleSubmit(MappleGPUVM *vm)
 {
 	uint64_t unfinished = vm->seqNext - vm->seqDone;
 	vm->unfinishedMax = MAX(vm->unfinishedMax, unfinished + 1);
-	if (fInflightLimit == 0 || strcmp(vm->proc, "backboardd") == 0 || unfinished < fInflightLimit) {
+	bool exempt = fSched ? vm->schedClass == MAPPLE_GPU_COMPOSITOR : strcmp(vm->proc, "backboardd") == 0;
+	if (fInflightLimit == 0 || exempt || unfinished < fInflightLimit) {
 		return;
 	}
 	vm->throttled++;
@@ -4721,6 +4793,7 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			say(o, end, "compositor_first=%d\ncompositor_picks=%llu\ninflight_limit=%u\nsurface_inuse=%d\n"
 			    "surfaces_in_use=%d\npriority_inherit=%d\npi_boosts=%llu\npi_picks=%llu\n", fCompositorFirst,
 			    fCompositorPicks, fInflightLimit, fSurfaceInUse, fSurfacesInUse, fPriorityInherit, fPiBoosts, fPiPicks);
+			say(o, end, "sched=%d\nsched_picks=%llu\n", fSched, fSchedPicks);
 			for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
 				bool seen = false;
 				for (MappleGPUVM *w = fVMs; w != v; w = w->nextVM) {

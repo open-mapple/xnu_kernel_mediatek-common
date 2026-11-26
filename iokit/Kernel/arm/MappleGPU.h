@@ -145,6 +145,8 @@ public:
 	 */
 	uint64_t   seqNext, seqDone;
 	uint64_t   boostSeq;      /* mp_gpu_pi: its queued jobs up to this number start before other queued work */
+	int        schedClass;    /* mp_gpu_sched: MAPPLE_GPU_COMPOSITOR or MAPPLE_GPU_CLIENT, from proc */
+	uint64_t   served;        /* mp_gpu_sched: the accelerator's fServed when a job of it last started */
 	MappleGPUJob *jobHead, *jobTail;
 	IOBufferMemoryDescriptor *completionMD;
 	struct vgpu_completion   *completion;
@@ -346,6 +348,8 @@ private:
 	MappleGPUJob *nextStartable(uint32_t slot, bool forArm);
 	void throttleSubmit(MappleGPUVM *vm);
 	MappleGPUJob *nextStartableOf(uint32_t slot, bool forArm, uint8_t filter);   /* filter: 0 any, 1 backboardd's, 2 boosted */
+	MappleGPUJob *nextStartableSched(uint32_t slot, bool forArm);                 /* mp_gpu_sched */
+	bool startable(MappleGPUJob *job, uint32_t slot, bool forArm, uint32_t *wait);
 	void boostFence(MappleGPUFence *f, uint32_t depth);
 	void kick(void);
 	void startJob(uint32_t slot, MappleGPUJob *job);
@@ -465,6 +469,9 @@ public:
 	int cacheMode(void) const { return fCacheMode; }
 	bool        fFootprint;         /* mp_gpu_footprint: GPU memory in its process's phys_footprint (1 default) */
 	bool        fCompositorFirst;   /* mp_gpu_prio: backboardd's ready jobs start before other queued jobs (0 default) */
+	bool        fSched;             /* mp_gpu_sched (MappleGPUSched.h; 0 default): with it priority inheritance on and
+	                                 * mp_gpu_inflight 2 unless given, for every process outside the compositor's */
+	uint64_t    fServed, fSchedPicks;   /* jobs started (the connections' served stamps); started ahead of an earlier job */
 	bool        fPriorityInherit;   /* mp_gpu_pi: the jobs a backboardd job waits for start first (0 default) */
 	uint64_t    fPiBoosts, fPiPicks;   /* connections' queued jobs boosted; jobs started ahead of an earlier one because boosted */
 	uint64_t    fCompositorPicks;   /* times a backboardd job started ahead of an earlier job of another process */
