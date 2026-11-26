@@ -189,7 +189,9 @@ main(int argc, char **argv)
 		uint32_t r = at(SV_SW_CTL, 1, 0), t1 = at(0x018, 1, 0), t2 = at(0x130, 1, 0), base = at(SV_IMGO_BASE, 1, 0);
 		uint32_t me = at(SV_MODULE_EN, 1, 0);
 
-		assert(f.ev[r].v == 1 && r < t1 && t1 < t2 && t2 < base && base < me && me == at(SV_FBC_CTL1, 1, 0) + 1);
+		assert(f.ev[r].v == 0 && f.ev[at(SV_SW_CTL, 1, r + 1)].v == 1);       /* 0, then IMGO_RST_TRIG */
+		r = at(SV_SW_CTL, 1, r + 1);
+		assert(r < t1 && t1 < t2 && t2 < base && base < me && me == at(SV_FBC_CTL1, 1, 0) + 1);
 		assert(at(SV_SW_CTL, 1, r + 1) < t1);   /* SW_RST and back to 0 before the table */
 	}
 	assert(f.reg[SV_IMGO_BASE / 4] == 0x80000000 && f.reg[SV_DMA2_BASE / 4] == 0x80000000 + CAM_BUF_SLOT);

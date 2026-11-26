@@ -148,13 +148,13 @@ cam_sv_wr(const struct cam_sv_io *io, uint32_t off, uint32_t v, uint32_t *back)
 	return io->sv(io->ctx, true, off, back);
 }
 
-/* camera_isp.c's CAMSV reset: IMGO_RST_TRIG, its status (bits 1:0 = 3) within 10 ms, SW_RST, then 0. */
+/* camera_isp.c's CAMSV reset (:4544-4563): 0, IMGO_RST_TRIG, its status (bits 1:0 = 3) within 10 ms, SW_RST, 0. */
 static inline bool
 cam_sv_reset(const struct cam_sv_io *io)
 {
 	uint32_t v = 0;
 
-	if (!cam_sv_wr(io, SV_SW_CTL, 0x1, &v)) {
+	if (!cam_sv_wr(io, SV_SW_CTL, 0x0, &v) || !cam_sv_wr(io, SV_SW_CTL, 0x1, &v)) {
 		return false;
 	}
 	for (int k = 0; k <= 10 && (v & 0x3) != 0x3; k++) {
