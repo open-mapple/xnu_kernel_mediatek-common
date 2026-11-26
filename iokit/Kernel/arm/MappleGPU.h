@@ -533,6 +533,7 @@ private:
 	void callReset(void);
 	/* "gpu clocks": CPU, CCI and MFG PLLs from apmixedsys (read only) */
 	void clocksDump(char **out, char *end);
+	void jobsDump(char **out, char *end);
 
 	/* unknown user clients and property reads, for "gpu probe" (fProbeLock) */
 	IOLock *fProbeLock;

@@ -3343,6 +3343,69 @@ absUs(uint64_t abs)
 	return ns / 1000;
 }
 
+/*
+ * Gated, "gpu jobs": each slot's running job and its queue, with every unsignalled dependency's owner: the job whose
+ * fence it is (process, its number, running or queued, and where), a surface promise's connection, or none found.
+ * A waiting chain across processes reads off directly.
+ */
+void
+MappleGPUAccelerator::jobsDump(char **o, char *end)
+{
+	uint64_t now = mach_absolute_time();
+	auto ms = [now](uint64_t at) -> uint64_t {
+		uint64_t ns = 0;
+		if (at != 0 && at <= now) {
+			absolutetime_to_nanoseconds(now - at, &ns);
+		}
+		return ns / 1000000;
+	};
+	auto where = [this](MappleGPUFence *f, char *buf, size_t len) {
+		for (uint32_t s = 0; s < 2; s++) {
+			if (fRunning[s] != NULL && fRunning[s]->fence == f) {
+				snprintf(buf, len, "%s[%d]#%llu running on slot %u", fRunning[s]->vm->proc, fRunning[s]->vm->pid,
+				    fRunning[s]->seq, s);
+				return;
+			}
+			uint32_t pos = 0;
+			for (MappleGPUJob *j = fQueue[s]; j != NULL; j = j->next, pos++) {
+				if (j->fence == f) {
+					snprintf(buf, len, "%s[%d]#%llu queued on slot %u at %u", j->vm->proc, j->vm->pid, j->seq, s, pos);
+					return;
+				}
+			}
+		}
+		if (f->promise && f->owner != NULL) {
+			snprintf(buf, len, "a surface promise of %s[%d]", f->owner->proc, f->owner->pid);
+		} else {
+			snprintf(buf, len, "no queued or running job");
+		}
+	};
+	char who[96];
+
+	for (uint32_t s = 0; s < 2; s++) {
+		MappleGPUJob *r = fRunning[s];
+		if (r != NULL) {
+			say(o, end, "slot %u running: %s[%d]#%llu for %llu ms\n", s, r->vm->proc, r->vm->pid, r->seq, ms(r->startAt));
+		} else {
+			say(o, end, "slot %u running: none\n", s);
+		}
+		uint32_t pos = 0;
+		for (MappleGPUJob *j = fQueue[s]; j != NULL && *o < end - 160; j = j->next, pos++) {
+			uint32_t waiting = 0;
+			say(o, end, "slot %u queued %u: %s[%d]#%llu submitted %llu ms ago", s, pos, j->vm->proc, j->vm->pid, j->seq,
+			    ms(j->submitAt));
+			for (unsigned i = 0; j->deps != NULL && i < j->deps->getCount(); i++) {
+				MappleGPUFence *f = OSDynamicCast(MappleGPUFence, j->deps->getObject(i));
+				if (f != NULL && !f->signalled) {
+					where(f, who, sizeof(who));
+					say(o, end, "%s waits on %s", waiting++ ? ";" : ",", who);
+				}
+			}
+			say(o, end, "%s\n", waiting ? "" : ", ready");
+		}
+	}
+}
+
 void
 MappleGPUAccelerator::latencyStats(char **out, char *end)
 {
@@ -4598,6 +4661,8 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 			}
 		} else if (strncmp(args, "clocks", 6) == 0) {
 			clocksDump(o, end);
+		} else if (strncmp(args, "jobs", 4) == 0) {
+			jobsDump(o, end);
 		} else if (strncmp(args, "kv", 2) == 0) {
 			/* KA1 (gpu/docs/RICHIESTE-KERNEL.md): stable key=value lines for Viva Manager */
 			uint32_t cur = fPowered ? fClockOpp : fOpp, tvg, tvs;
