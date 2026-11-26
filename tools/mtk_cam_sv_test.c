@@ -138,8 +138,13 @@ main(int argc, char **argv)
 	assert(cam_sv_geom(&tb, &g) && g.line == 5100 && g.stride == 5104 && g.lines == 3072);
 	n = made_up("W 00000420 12345000\n");
 	assert(strcmp(cam_sv_parse(text, n, &tb), "a register this code sets itself") == 0);
-	n = made_up("W 00000a00 00008c00\n");
-	assert(cam_sv_parse(text, n, &tb) != NULL);
+	n = made_up("W 00000a00 00008c00\n");          /* a table's FBC: written in our place, before MODULE_EN */
+	assert(cam_sv_parse(text, n, &tb) == NULL);
+	reset_fake();
+	o = 0;
+	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && f.reg[SV_FBC_CTL1 / 4] == 0x8c00);
+	assert(at(SV_FBC_CTL1, 1, 0) + 1 == at(SV_MODULE_EN, 1, 0));
+	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
 	n = made_up("W 00001000 00000000\n");
 	assert(strcmp(cam_sv_parse(text, n, &tb), "an offset outside camsv3") == 0);
 	n = made_up("R 00000168 00000000\n");
