@@ -349,12 +349,13 @@ frame_dump(uint32_t at, char *out, size_t len, size_t *op)
 
 /*
  * Before the JN1's stream-on, so camsv3 sees the first frame from its start: SENINF1's CSI-2 and mux interrupt
- * status cleared as seninf.c:223/234 does (read after the frame), camsv3's state logged, its TG on.
+ * status cleared as seninf.c:223/234 does (read after the frame), camsv3's interrupt status read (which clears it),
+ * camsv3's state logged, its TG on.
  */
 static void
 frame_arm(const struct cam_jn1_io *jio, uint8_t *fc0, uint32_t *fbc0, char *out, size_t len, size_t *op)
 {
-	uint32_t v, w[3] = { 0 };
+	uint32_t v, w[4] = { 0 };
 	size_t o = *op;
 
 	v = 0xffffffffu;
@@ -366,7 +367,9 @@ frame_arm(const struct cam_jn1_io *jio, uint8_t *fc0, uint32_t *fbc0, char *out,
 	(void)sv_rw(NULL, false, SV_SW_CTL, &w[0]);
 	(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &w[1]);
 	(void)sv_rw(NULL, false, SV_FBC_CTL1, &w[2]);
-	say("cam: step 4: before TG on: SW_CTL %#x, DMA status %#x, FBC %08x %08x\n", w[0], w[1], w[2], *fbc0);
+	(void)sv_rw(NULL, false, SV_INT_STATUS, &w[3]);
+	say("cam: step 4: before TG on: SW_CTL %#x, DMA status %#x, FBC %08x %08x, interrupt status %#x (cleared)\n", w[0],
+	    w[1], w[2], *fbc0, w[3]);
 	v = 1;
 	(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
 	*op = o;
@@ -418,8 +421,9 @@ frame_capture(const struct cam_jn1_io *jio, uint8_t fc0, uint32_t fbc0, char *ou
 	    "after: CSI-2 interrupt status %#x, mux interrupt status %#x\n", at_off[0], at_off[1], at_off[2], at_off[3],
 	    at_off[4], csi_irq, mux_irq);
 	say("cam: step 4: TG on before stream-on; the JN1's frame count moved at %u ms%s, PASS1_DONE at %u ms%s, TG off "
-	    "at %u ms; TG size %#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved, moved ? "" : " (NEVER)",
-	    done, done ? "" : " (NEVER)", off_at, size, size >> 16, size & 0xffff, fbc0, fbc, sof, mux);
+	    "at %u ms; TG size %#x (%u x %u); FBC %08x -> %08x; DMA status %#x; cam mux 5 measured %08x\n", moved,
+	    moved ? "" : " (NEVER)", done, done ? "" : " (NEVER)", off_at, size, size >> 16, size & 0xffff, fbc0, fbc, sof,
+	    mux);
 	say("cam: step 4: camsv3 interrupt bits seen %#x:", ints);
 	for (b = 0; b < 32; b++) {
 		if (nint[b]) {
