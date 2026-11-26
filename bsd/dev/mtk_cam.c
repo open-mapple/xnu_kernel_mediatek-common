@@ -322,9 +322,9 @@ frame_setup(const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
  * interrupt status (read-clear, the kernel's on XNU) and the JN1's frame count are collected throughout.
  */
 /*
- * At the TG's end (PASS1_DONE or its timeout), read only: camsv3's whole page (as Android's own snapshots read it;
- * not its read-clear interrupt status) and its path's SMI blocks (mt6781_cam_sv_dump), their non-zero words, to set
- * beside Android's.
+ * At the TG's end (after TG off at PASS1_DONE, before it at the timeout), read only: camsv3's whole page (as
+ * Android's own snapshots read it; not its read-clear interrupt status) and its path's SMI blocks
+ * (mt6781_cam_sv_dump), their non-zero words, to set beside Android's.
  */
 static void
 frame_dump(uint32_t at, char *out, size_t len, size_t *op)
@@ -401,10 +401,15 @@ frame_capture(const struct cam_jn1_io *jio, uint8_t fc0, uint32_t fbc0, char *ou
 			(void)sv_rw(NULL, false, SV_DMA_SOF_RSTSTAT, &at_off[2]);
 			(void)sv_rw(NULL, false, SV_FBC_CTL2, &at_off[3]);
 			(void)sv_rw(NULL, false, SV_TG_SIZE, &at_off[4]);
+			if (!done) {
+				frame_dump(t, out, len, &o);    /* nothing written to tear: read with the TG still on */
+			}
 			v = 0;
 			(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
 			off_at = t;
-			frame_dump(t, out, len, &o);
+			if (done) {
+				frame_dump(t, out, len, &o);
+			}
 		}
 		if (off_at && t >= off_at + FRAME_END_MS) {
 			break;
