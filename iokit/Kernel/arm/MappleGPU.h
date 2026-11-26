@@ -371,6 +371,8 @@ private:
 	void stateUpdate(uint64_t at);
 	void latencyStats(char **out, char *end);
 	void latencyReset(void);
+	MappleGPUJob *jobOfFence(MappleGPUFence *f);
+	void queueDump(char **out, char *end);
 	static void jobTimer(OSObject *owner, IOTimerEventSource *src);
 	static void dvfsTimer(OSObject *owner, IOTimerEventSource *src);
 	static void perfTimer(OSObject *owner, IOTimerEventSource *src);

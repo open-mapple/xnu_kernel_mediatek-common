@@ -3364,6 +3364,86 @@ MappleGPUAccelerator::latencyStats(char **out, char *end)
 	    fIrqN, fFastKick ? "on" : "off", fFastArmed, fFastStarts);
 }
 
+/* Gated: the unfinished job whose fence is `f`, NULL if none (a fence signalled by hand, a promise). */
+MappleGPUJob *
+MappleGPUAccelerator::jobOfFence(MappleGPUFence *f)
+{
+	for (MappleGPUVM *v = fVMs; v != NULL; v = v->nextVM) {
+		for (MappleGPUJob *j = v->jobHead; j != NULL; j = j->vmNext) {
+			if (j->fence == f) {
+				return j;
+			}
+		}
+	}
+	return NULL;
+}
+
+/*
+ * Gated, "gpu queue": the running jobs, then per connection and slot its first queued job (a connection's jobs start
+ * in order, so that one holds back the rest), how long since it was submitted, and every unsignalled fence it
+ * waits for: the job that signals it (its connection, number, running or queued, age) or what else it is.
+ */
+void
+MappleGPUAccelerator::queueDump(char **out, char *end)
+{
+	uint64_t now = mach_absolute_time();
+	for (uint32_t slot = 0; slot < 2; slot++) {
+		MappleGPUJob *r = fRunning[slot];
+		if (r != NULL) {
+			say(out, end, "s%u running %s[%d] #%llu for %llu ms\n", slot, r->vm->proc, r->vm->pid, r->seq,
+			    absUs(now - r->startAt) / 1000);
+		}
+	}
+	for (uint32_t slot = 0; slot < 2; slot++) {
+		MappleGPUVM *seen[32];
+		uint32_t queued[32], n = 0, more = 0;
+		MappleGPUJob *head[32];
+		for (MappleGPUJob *j = fQueue[slot]; j != NULL; j = j->next) {
+			uint32_t i = 0;
+			while (i < n && seen[i] != j->vm) {
+				i++;
+			}
+			if (i == n) {
+				if (n == 32) {
+					more++;
+					continue;
+				}
+				seen[n] = j->vm;
+				head[n] = j;
+				queued[n++] = 0;
+			}
+			queued[i]++;
+		}
+		for (uint32_t i = 0; i < n; i++) {
+			MappleGPUJob *j = head[i];
+			say(out, end, "s%u %s[%d] %u queued, first #%llu submitted %llu ms ago", slot, j->vm->proc, j->vm->pid,
+			    queued[i], j->seq, absUs(now - j->submitAt) / 1000);
+			bool waits = false;
+			for (unsigned int k = 0; j->deps != NULL && k < j->deps->getCount(); k++) {
+				MappleGPUFence *f = (MappleGPUFence *)j->deps->getObject(k);
+				if (f->signalled) {
+					continue;
+				}
+				waits = true;
+				MappleGPUJob *d = jobOfFence(f);
+				if (d != NULL) {
+					say(out, end, "; waits %s[%d] #%llu %s, submitted %llu ms ago", d->vm->proc, d->vm->pid, d->seq,
+					    d->startAt != 0 ? "running" : "queued", absUs(now - d->submitAt) / 1000);
+				} else if (f->promise) {
+					say(out, end, "; waits a promise of %s[%d]", f->owner != NULL ? f->owner->proc : "?",
+					    f->owner != NULL ? f->owner->pid : -1);
+				} else {
+					say(out, end, "; waits a fence without a job");
+				}
+			}
+			say(out, end, waits ? "\n" : "; nothing unsignalled\n");
+		}
+		if (more != 0) {
+			say(out, end, "s%u %u more queued jobs of other connections\n", slot, more);
+		}
+	}
+}
+
 /* K0g: per-selector cost of the user client calls. Any thread. */
 void
 MappleGPUAccelerator::callDone(uint32_t selector, uint64_t abs, bool trap)
@@ -4582,6 +4662,8 @@ MappleGPUAccelerator::linkCommand(const char *args, char *out, size_t outLen)
 				}
 			}
 			say(o, end, "\n");
+		} else if (strncmp(args, "queue", 5) == 0) {
+			queueDump(o, end);
 		} else if (strncmp(args, "lat", 3) == 0) {
 			if (strncmp(args, "lat reset", 9) == 0) {
 				latencyReset();
