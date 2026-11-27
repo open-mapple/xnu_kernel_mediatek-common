@@ -24,6 +24,9 @@
  * earpiece route: what the plug-in says plays on the earpiece (MAPPLE_AUDIO_SET_ROUTE) does, at RCV_FIRST, Darwin's
  * volume in the samples; without it, it plays on the speaker.
  *
+ * Boot-arg mp_audio_call (default 0): 1 lets mtk_audio_call_start() bring up a call's voice path, the modem's PCM 2
+ * through the AFE to the earpiece or the speaker and back from the mic, no CPU in it. Needs mp_audio_steps=0.
+ *
  * Boot-arg mp_vib_steps (default 0): 0 status; 1 one 100 ms buzz at Android's VIBR voltage;
  * 2 /dev/mapple-haptic runs the motor while iOS's haptic waveform is loud enough: at least mp_vib_ms (default 80; at
  * Android's 30 ms vib_timer the motor barely spins up and iOS's taps were faint) once the waveform peaks above
@@ -58,7 +61,11 @@ extern uint32_t mt6781_afe_dl1_position(void);
 extern bool mt6781_afe_ul_start(volatile uint32_t **ring, uint32_t *bytes);
 extern uint32_t mt6781_afe_ul_position(void);
 extern void mt6781_afe_ul_stop(void);
+extern bool mt6781_afe_call_start(uint32_t rate);
+extern void mt6781_afe_call_stop(void);
 extern void mt6781_afe_down(void);
+bool mtk_audio_call_start(bool speaker, uint32_t rate_hz);
+void mtk_audio_call_stop(void);
 
 #define PA_PIN          164
 #define PA_BUS          3
@@ -1009,6 +1016,75 @@ out:
 	thread_terminate(current_thread());
 }
 
+/* ---- the call ---- */
+
+static uint32_t call_arg;
+static struct {
+	bool afe, codec, rcv, lineout, mic, path;
+} voice;
+
+void
+mtk_audio_call_stop(void)
+{
+	if (voice.path) {
+		mt6781_afe_call_stop();
+	}
+	if (voice.mic) {
+		mic_codec_down();
+	}
+	if (pa_on) {
+		pa_off();
+	}
+	if (voice.lineout) {
+		lineout_down();
+	}
+	if (voice.rcv) {
+		receiver_down();
+	}
+	if (voice.codec) {
+		codec_down();
+	}
+	if (voice.afe) {
+		mt6781_afe_down();
+	}
+	voice.afe = voice.codec = voice.rcv = voice.lineout = voice.mic = voice.path = false;
+}
+
+/* The earpiece (speaker false) or the speaker, and the mic, on the modem's speech at 8000 or 16000 Hz. */
+bool
+mtk_audio_call_start(bool speaker, uint32_t rate_hz)
+{
+	bool out = false;
+
+	if (call_arg == 0 || steps != 0 || voice.afe) {
+		return false;
+	}
+	voice.afe = mt6781_afe_up();
+	voice.codec = voice.afe && codec_up();
+	if (voice.codec && speaker) {
+		if (pa_detect()) {
+			voice.lineout = true;
+			out = lineout_up(mtk_audio_lol_code(below_base));
+		}
+		if (out) {
+			lol_now = mtk_audio_lol_code(below_base);
+			speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
+			out = pa_start();
+		}
+	} else if (voice.codec) {
+		lineout_down();
+		voice.rcv = true;
+		out = receiver_up(RCV_FIRST);
+	}
+	voice.mic = out;
+	voice.path = out && mic_codec_up() && mt6781_afe_call_start(rate_hz);
+	if (!voice.path) {
+		mtk_audio_call_stop();
+	}
+	printf("audio: call %s on the %s at %u Hz\n", voice.path ? "up" : "NOT up", speaker ? "speaker" : "earpiece", rate_hz);
+	return voice.path;
+}
+
 /* ---- the motor ---- */
 
 static uint64_t vib_until;      /* mach time the motor may run to: /dev/mapple-haptic's sink sets it */
@@ -1105,6 +1181,7 @@ mtk_audio_start(void)
 	vib_ms = MIN(MAX(vib_ms, 30), 500);
 	(void)PE_parse_boot_argn("mp_vib_floor", &vib_floor, sizeof(vib_floor));
 	(void)PE_parse_boot_argn("mp_audio_rcv", &rcv, sizeof(rcv));
+	(void)PE_parse_boot_argn("mp_audio_call", &call_arg, sizeof(call_arg));
 	steps = steps > 5 ? 5 : steps;
 	if (steps >= 3 && (PA_FITTED == PA_NONE || (PA_FITTED == PA_AW87319 && !AW_ANDROID))) {
 		printf("audio: mp_audio_steps=%u refused: the amplifier (and an AW87319's registers) not known from Android yet; "
