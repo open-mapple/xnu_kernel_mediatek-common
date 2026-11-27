@@ -123,7 +123,7 @@ int
 main(int argc, char **argv)
 {
 	struct cam_rx_tbl tb;
-	struct cam_sv_state st;
+	struct cam_sv_state st = { 0 };
 	struct cam_sv_shape sh;
 	struct cam_sv_geom g;
 	const uint64_t pa = 0x80000000;
@@ -178,6 +178,37 @@ main(int argc, char **argv)
 	assert(f.reg[SV_IMGO_XSIZE / 4] == 2399 && f.reg[SV_IMGO_YSIZE / 4] == 1079);
 	assert(f.reg[SV_IMGO_STRIDE / 4] == 0x08070960);
 	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
+	/* a smaller DMA asked for: 1200 bytes x 1080, 2400 x 540; never larger, whole words only */
+	{
+		struct cam_sv_geom h = g;
+
+		assert(cam_sv_shrink(&h, 1200, 0) && h.line == 1200 && h.stride == 1200 && h.lines == 1080);
+		h = g;
+		assert(cam_sv_shrink(&h, 0, 540) && h.line == 2400 && h.lines == 540);
+		h = g;
+		assert(!cam_sv_shrink(&h, 2408, 0) && !cam_sv_shrink(&h, 0, 1081) && !cam_sv_shrink(&h, 1204, 0));
+		h = g;
+		assert(cam_sv_shrink(&h, 0, 0) && h.line == 2400 && h.lines == 1080);
+	}
+	reset_fake();
+	o = 0;
+	st.dma_line = 1200;
+	st.dma_lines = 1080;
+	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o));
+	assert(f.reg[SV_IMGO_XSIZE / 4] == 1199 && f.reg[SV_IMGO_YSIZE / 4] == 1079 &&
+	    f.reg[SV_IMGO_STRIDE / 4] == 0x080704b0);
+	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
+	st.dma_line = 4800;
+	assert(!cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o));
+	st.dma_line = st.dma_lines = 0;
+	{
+		uint32_t l, n2;
+
+		assert(cam_sv_size_arg("", &l, &n2) && l == 0 && n2 == 0 && cam_sv_size_arg(" 2400x540", &l, &n2) &&
+		    l == 2400 && n2 == 540);
+		assert(!cam_sv_size_arg(" 2400", &l, &n2) && !cam_sv_size_arg(" x540", &l, &n2) &&
+		    !cam_sv_size_arg(" 1200x", &l, &n2) && !cam_sv_size_arg(" 12a0x5", &l, &n2));
+	}
 
 	/* before the stream: mux, reset, the table (MODULE_EN held back), ours, MODULE_EN; then the read-backs */
 	n = made_up("");

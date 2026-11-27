@@ -73,6 +73,7 @@ struct cam_sv_io {
 struct cam_sv_state {
 	uint32_t stage, mux[CAM_MUX_WORDS], module_en, fbc;     /* mux: cam mux 5's OPT, CHK0, CHK1, then CTRL1 */
 	uint32_t enq;                                           /* the table's IMGO_FBC enqueue word, 0 without one */
+	uint32_t dma_line, dma_lines;                           /* a smaller DMA size asked for, 0: the grab window's */
 };
 
 enum { SV_NOTHING, SV_MUX, SV_RESET, SV_WRITTEN };
@@ -92,6 +93,49 @@ cam_sv_ours(uint32_t off)
 struct cam_sv_geom {
 	uint32_t line, stride, lines;
 };
+
+/*
+ * A DMA size smaller than the grab window's (bytes a line, whole 8-byte words; lines), 0 keeping either; false if
+ * either is larger. The DMA then writes no further than it would for the whole window.
+ */
+static inline bool
+cam_sv_shrink(struct cam_sv_geom *g, uint32_t line, uint32_t lines)
+{
+	if (line > g->line || lines > g->lines || line % 8 != 0) {
+		return false;
+	}
+	if (line != 0) {
+		g->line = line;
+		g->stride = (line + 15) & ~15u;
+	}
+	g->lines = lines != 0 ? lines : g->lines;
+	return true;
+}
+
+/* An optional " LINExLINES" (decimal) at arg; true without one (both 0) or with a well-formed one. */
+static inline bool
+cam_sv_size_arg(const char *a, uint32_t *line, uint32_t *lines)
+{
+	uint32_t *v = line;
+
+	*line = *lines = 0;
+	while (*a == ' ') {
+		a++;
+	}
+	if (*a == 0) {
+		return true;
+	}
+	for (; *a != 0; a++) {
+		if (*a >= '0' && *a <= '9' && *v < 100000) {
+			*v = *v * 10 + (uint32_t)(*a - '0');
+		} else if (*a == 'x' && v == line && *line != 0) {
+			v = lines;
+		} else {
+			return false;
+		}
+	}
+	return v == lines && *lines != 0;
+}
 
 /* From the table's grab window; false without one, or one that isn't whole RAW10 groups or doesn't fit 4080 x 3072. */
 static inline bool
@@ -197,6 +241,10 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 	st->stage = SV_NOTHING;
 	if (!cam_sv_geom(tb, &g)) {
 		CAM_SV_SAY("cam: step 4: the table has no usable grab window\n");
+		return false;
+	}
+	if (!cam_sv_shrink(&g, st->dma_line, st->dma_lines)) {
+		CAM_SV_SAY("cam: step 4: DMA size %u x %u: not within the grab window's\n", st->dma_line, st->dma_lines);
 		return false;
 	}
 	if ((buf_pa & 0xfff) || buf_pa + CAM_BUF_SIZE > (1ull << 32)) {

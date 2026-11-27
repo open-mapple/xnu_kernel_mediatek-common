@@ -960,13 +960,14 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 	struct cam_sv_shape sh;
 	struct cam_sv_geom g = { 0, 0, 0 };
 	const char *why, *line, *nl;
-	uint32_t want = 0, want_sv = 0, i;
+	uint32_t want = 0, want_sv = 0, dma_line = 0, dma_lines = 0, i;
 	size_t n, o;
 	int err;
 
-	if (!fnv_arg(&arg, &want) || (frame && !fnv_arg(&arg, &want_sv))) {
-		snprintf(out, outLen, "cam: usage: cam stream RXFNV | cam frame RXFNV SVFNV (each table's FNV-1a, 8 "
-		    "lower-case hex digits)\n");
+	if (!fnv_arg(&arg, &want) || (frame && !fnv_arg(&arg, &want_sv)) ||
+	    (frame && !cam_sv_size_arg(arg, &dma_line, &dma_lines))) {
+		snprintf(out, outLen, "cam: usage: cam stream RXFNV | cam frame RXFNV SVFNV [LINExLINES] (each table's "
+		    "FNV-1a, 8 lower-case hex digits; a smaller DMA size, bytes a line and lines)\n");
 		return;
 	}
 	if (frame && cam_buf == 0) {
@@ -991,9 +992,16 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 	    tb.nw, tb.n - tb.nw, want);
 	if (frame) {
 		(void)cam_sv_geom(&sv, &g);
+		if (!cam_sv_shrink(&g, dma_line, dma_lines)) {
+			snprintf(out, outLen, "cam: step 4: DMA size %u x %u: not within the table's grab window: nothing done\n",
+			    dma_line, dma_lines);
+			return;
+		}
+		sv_st.dma_line = dma_line;
+		sv_st.dma_lines = dma_lines;
 		o += (size_t)snprintf(full + o, sizeof(full) - o, "cam: step 4: table %s: %u writes, FNV %08x; frame %u lines "
-		    "of %u bytes, stride %u; buffer %#llx, %u bytes\n", CAM_SV_TABLE, sv.nw, want_sv, g.lines, g.line, g.stride,
-		    (unsigned long long)cam_buf_pa, CAM_BUF_SIZE);
+		    "of %u bytes, stride %u%s; buffer %#llx, %u bytes\n", CAM_SV_TABLE, sv.nw, want_sv, g.lines, g.line,
+		    g.stride, dma_line || dma_lines ? " (asked for)" : "", (unsigned long long)cam_buf_pa, CAM_BUF_SIZE);
 	}
 	frame_taken = false;
 	o += power(full + o, sizeof(full) - o, true, &tb, frame ? &sv : NULL);
@@ -1025,6 +1033,7 @@ ring_thread(__unused void *arg, __unused wait_result_t w)
 	lck_mtx_lock(&cam_lock);
 	ring_mode = true;
 	ring_ran = false;
+	sv_st.dma_line = sv_st.dma_lines = 0;
 	full[0] = 0;
 	(void)power(full, sizeof(full), true, &ring_tb, &ring_sv);
 	ring_mode = false;
