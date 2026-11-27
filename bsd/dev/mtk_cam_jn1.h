@@ -528,6 +528,7 @@ cam_jn1_ae_clamp(uint32_t lines, uint32_t gain, uint32_t frame_lines)
 	    JN1_FRAME_LINES_MAX : want;
 	ae.lines = lines < JN1_MIN_SHUTTER ? JN1_MIN_SHUTTER : lines > ae.frame_lines - JN1_MARGIN ?
 	    ae.frame_lines - JN1_MARGIN : lines;
+	ae.lines &= ~3u;        /* hs_video bins 4sumA2A2 (:197): whole groups of 4 lines (:726-727) */
 	ae.gain = gain < JN1_GAIN_UNITY ? JN1_GAIN_UNITY : gain > JN1_GAIN_MAX ? JN1_GAIN_MAX : gain;
 	return ae;
 }
