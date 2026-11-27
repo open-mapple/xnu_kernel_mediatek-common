@@ -24,6 +24,13 @@
 #define SV_INT_STATUS           0x01cu
 #define SV_PASS1_DONE           (1u << 11)      /* SV_HW_PASS1_DON_ST, realme's cameraisp mt6853 cam_regs.h:172 */
 #define SV_SW_CTL               0x020u
+/*
+ * IMGO_FBC (MediaTek's name in realme's cameraisp mt6765 camera_isp.c:2174, the same camsv top as mt6853's): bit 0
+ * reads back 0. MediaTek's ISP3.0 camsv driver enqueues a buffer by writing its address, then 1 to its IMGO_FBC
+ * (mtk_camsv30_hw.c mtk_camsv30_update_buffers_add). A table's line for it is held back and written last, as the
+ * one enqueue before the stream; Android's first SOF shows FBC_CTL2 0x00010001 (RCNT 1, FBC_CNT 1).
+ */
+#define SV_IMGO_FBC             0x02cu
 #define SV_TG_VF_CON            0x134u
 #define SV_TG_GRAB_PXL          0x138u          /* end << 16 | start, end exclusive */
 #define SV_TG_GRAB_LIN          0x13cu
@@ -38,7 +45,7 @@
 /*
  * FBC_EN with FBC_NUM 1, FBC_MODE 0 (realme's cameraisp mt6853 inc/cam_regs.h:759-770): camera_isp.c:9127-9146
  * counts a frame as dropped while CTL1 is 0, and in this mode while FBC_NUM - FBC_CNT is 0: one frame written, the
- * rest dropped. Android runs queue mode (0x8c00), whose buffers its HAL enqueues by a register in no realme source.
+ * rest dropped. Android runs queue mode (0x8c00), a buffer enqueued through IMGO_FBC (below) each time.
  * A table's FBC_CTL1 line takes its place, written with ours just before MODULE_EN.
  */
 #define SV_FBC_ONE              0x8001u
@@ -181,7 +188,8 @@ static inline bool
 cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t buf_pa, struct cam_sv_state *st,
     char *out, size_t len, size_t *op)
 {
-	uint32_t v, back, module_en = 0, stride = 0, fbc = SV_FBC_ONE, i, bad = 0;
+	uint32_t v, back, module_en = 0, stride = 0, fbc = SV_FBC_ONE, enq = 0, i, bad = 0;
+	bool has_enq = false;
 	uint64_t slot = buf_pa + CAM_BUF_SLOT;
 	struct cam_sv_geom g;
 
@@ -229,6 +237,11 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 			*(tb->addr[i] == SV_MODULE_EN ? &module_en : &fbc) = tb->val[i];
 			continue;
 		}
+		if (tb->addr[i] == SV_IMGO_FBC) {
+			enq = tb->val[i];
+			has_enq = true;
+			continue;
+		}
 		stride = tb->addr[i] == SV_IMGO_STRIDE ? tb->val[i] : stride;
 		if (!io->sv(io->ctx, false, tb->addr[i], &v) || !cam_sv_wr(io, tb->addr[i], tb->val[i], &back)) {
 			return false;
@@ -256,6 +269,15 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 			CAM_SV_SAY("cam: step 4: sv +%03x <- %08x reads %08x%s\n", ours[i].off, ours[i].val, back,
 			    back == ours[i].val ? "" : " NOT AS WRITTEN");
 		}
+	}
+	if (has_enq) {
+		uint32_t c2 = 0;
+
+		if (!cam_sv_wr(io, SV_IMGO_FBC, enq, &back) || !io->sv(io->ctx, false, SV_FBC_CTL2, &c2)) {
+			return false;
+		}
+		CAM_SV_SAY("cam: step 4: enqueue: sv +%03x <- %08x reads %08x; FBC_CTL2 %08x (RCNT %u, FBC_CNT %u)\n",
+		    SV_IMGO_FBC, enq, back, c2, c2 & 0xff, (c2 >> 16) & 0x1ff);
 	}
 	/* the readbacks the stream waits on: where and how much the DMA may write */
 	{

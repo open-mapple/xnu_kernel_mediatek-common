@@ -145,6 +145,17 @@ main(int argc, char **argv)
 	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o) && f.reg[SV_FBC_CTL1 / 4] == 0x8c00);
 	assert(at(SV_FBC_CTL1, 1, 0) + 1 == at(SV_MODULE_EN, 1, 0));
 	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
+	n = made_up("W 0000002c 00000011\nW 00000a00 00008c00\n");    /* the enqueue: once, after MODULE_EN */
+	assert(cam_sv_parse(text, n, &tb) == NULL);
+	reset_fake();
+	o = 0;
+	assert(cam_sv_setup(&tb, &io, pa, &st, out, sizeof(out), &o));
+	assert(at(SV_IMGO_FBC, 1, 0) > at(SV_MODULE_EN, 1, 0) && at(SV_IMGO_FBC, 1, 0) > at(SV_IMGO_BASE, 1, 0));
+	for (i = 0, y = 0; i < f.nev; i++) {
+		y += f.ev[i].off == SV_IMGO_FBC && f.ev[i].write;
+	}
+	assert(y == 1 && strstr(out, "cam: step 4: enqueue: sv +02c <- 00000011") != NULL);
+	cam_sv_teardown(&io, &st, out, sizeof(out), &o);
 	n = made_up("W 00001000 00000000\n");
 	assert(strcmp(cam_sv_parse(text, n, &tb), "an offset outside camsv3") == 0);
 	n = made_up("R 00000168 00000000\n");
