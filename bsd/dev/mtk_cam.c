@@ -1339,6 +1339,27 @@ boot_status(__unused void *arg, __unused wait_result_t w)
 	thread_terminate(current_thread());
 }
 
+/*
+ * /dev/mapple-camera once the root is mounted (devfs takes no node before, devfs_tree.c devfs_make_node), as
+ * usb_link.c makes /dev/mapplelink; its major searched from 24 up, as bsd_stubs.c's cdevsw_add advises.
+ */
+static void
+node_thread(__unused void *arg, __unused wait_result_t w)
+{
+	int k, major = -1;
+
+	for (k = 0; k < 240 && rootvnode == NULLVP; k++) {
+		delay_for_interval(250, NSEC_PER_MSEC);
+	}
+	if (rootvnode != NULLVP) {
+		major = cdevsw_add(-24, &cam_cdevsw);
+	}
+	printf("cam: step 5: /dev/mapple-camera %s (major %d, %d ms after start)\n", major >= 0 &&
+	    devfs_make_node(makedev(major, 0), DEVFS_CHAR, CAM_NODE_UID, CAM_NODE_UID, 0600, "mapple-camera") != NULL ?
+	    "made" : "NOT MADE", major, k * 250);
+	thread_terminate(current_thread());
+}
+
 void
 mtk_cam_start(void)
 {
@@ -1370,11 +1391,8 @@ mtk_cam_start(void)
 		printf("cam: step 4: buffer %u bytes at %#llx%s\n", CAM_BUF_SIZE, (unsigned long long)cam_buf_pa,
 		    cam_buf ? "" : ": NOT ALLOCATED");
 	}
-	if (steps >= 6 && cam_buf != 0) {
-		int major = cdevsw_add(-1, &cam_cdevsw);
-
-		printf("cam: step 5: /dev/mapple-camera %s (major %d)\n", major >= 0 && devfs_make_node(makedev(major, 0),
-		    DEVFS_CHAR, CAM_NODE_UID, CAM_NODE_UID, 0600, "mapple-camera") != NULL ? "made" : "NOT MADE", major);
+	if (steps >= 6 && cam_buf != 0 && kernel_thread_start(node_thread, NULL, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
 	}
 	if (steps >= 1 && kernel_thread_start(boot_status, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
