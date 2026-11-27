@@ -137,6 +137,29 @@ cam_sv_size_arg(const char *a, uint32_t *line, uint32_t *lines)
 	return v == lines && *lines != 0;
 }
 
+/*
+ * With a DMA line smaller than the grab window's RAW10 line, camsv3 has written 8-bit samples (seen with v8-nodb:
+ * the full width in DMA-line samples, black 16): repacked as MIPI RAW10 for readers, each sample << 2, four in five
+ * bytes.
+ */
+static inline uint32_t
+cam_raw10_bytes(uint32_t px)
+{
+	return px / 4 * 5;
+}
+
+static inline void
+cam_pack8to10(const uint8_t *in, uint32_t px, uint8_t *out)
+{
+	for (uint32_t i = 0; i + 4 <= px; i += 4, out += 5) {
+		out[0] = in[i];
+		out[1] = in[i + 1];
+		out[2] = in[i + 2];
+		out[3] = in[i + 3];
+		out[4] = 0;
+	}
+}
+
 /* From the table's grab window; false without one, or one that isn't whole RAW10 groups or doesn't fit 4080 x 3072. */
 static inline bool
 cam_sv_geom(const struct cam_rx_tbl *tb, struct cam_sv_geom *g)

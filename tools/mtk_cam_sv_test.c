@@ -344,6 +344,17 @@ main(int argc, char **argv)
 		f.reg[SV_FBC_CTL2 / 4] = 0x000101ff;    /* RCNT 255: slot 3 */
 		assert(cam_ring_sof(&io, &rs, pa, &hs, &slot) == 1 && slot == 3);
 	}
+	{
+		const uint8_t in[8] = { 0x10, 0x11, 0x12, 0x13, 0x20, 0x21, 0x22, 0x23 };
+		uint8_t out10[10];
+		struct cam_sv_geom q = { 2400, 2400, 1080 };
+
+		memset(out10, 0xee, sizeof(out10));
+		cam_pack8to10(in, 8, out10);
+		assert(out10[0] == 0x10 && out10[3] == 0x13 && out10[4] == 0 && out10[5] == 0x20 && out10[9] == 0);
+		assert(cam_raw10_bytes(1200) == 1500 && cam_raw10_bytes(2400) == 3000);
+		assert(cam_sv_shrink(&q, 1200, 1080) && cam_ring_slot_bytes(&q) == 0x13d000 && cam_ring_fits(&q));
+	}
 	assert(sizeof(struct cam_frame_head) == 120 && offsetof(struct cam_frame_head, sequence) == 40 &&
 	    offsetof(struct cam_frame_head, focus) == 96 && sizeof(struct cam_cmd) == 24);
 

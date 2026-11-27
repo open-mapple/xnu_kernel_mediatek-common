@@ -27,7 +27,8 @@
  *    and sizes read back as set. One frame, then all of it off; the frame's shape is logged (never its content) and
  *    the frame written to CAM_FRAME_FILE.
  * 5  /dev/mapple-camera (mobile's: cameracaptured opens it), in hs_video only: its first open runs step 4 with the
- *    tables in mp_cam_rx and mp_cam_sv (their FNVs), and camsv3 then keeps writing frames into a ring of
+ *    tables in mp_cam_rx and mp_cam_sv (their FNVs), the DMA sized by mp_cam_dma=LINExLINES if given (its lines
+ *    then 8-bit samples, handed out repacked as RAW10), and camsv3 then keeps writing frames into a ring of
  *    CAM_RING_SLOTS in the same buffer, each slot enqueued after a SOF as Android does; a read gives the newest
  *    frame not read yet (struct cam_frame_head, then its bytes), a write an exposure command within realme's limits
  *    (mtk_cam_jn1.h), applied after the next SOF and read back. The last close, no read for RING_IDLE_MS or no frame
@@ -129,6 +130,7 @@ static struct {
 	struct cam_sv_geom g;
 } ring;                         /* under ring_lock; step 5's thread owns everything else, under cam_lock */
 static bool ring_mode;          /* rx_stream streams into the ring instead of taking one frame */
+static uint32_t ring_dma_line, ring_dma_lines;  /* mp_cam_dma: the DMA's size, its lines 8-bit samples */
 static bool ring_ran;
 static struct cam_rx_tbl ring_tb, ring_sv;
 
@@ -534,7 +536,9 @@ ring_run(const struct cam_jn1_io *jio, const struct cam_rx_tbl *sv, char *out, s
 	log_lines(out);         /* steps 1-4 so far, before a stream of unknown length; the rest of the output follows */
 	o = 0;
 	out[0] = 0;
-	(void)cam_sv_geom(sv, &g);
+	lck_mtx_lock(&ring_lock);
+	g = ring.g;
+	lck_mtx_unlock(&ring_lock);
 	bytes = cam_ring_slot_bytes(&g);
 	ae.frame_lines = jn1_rd16(jio, 0x0340);
 	ae.lines = jn1_rd16(jio, 0x0202);
@@ -1033,7 +1037,8 @@ ring_thread(__unused void *arg, __unused wait_result_t w)
 	lck_mtx_lock(&cam_lock);
 	ring_mode = true;
 	ring_ran = false;
-	sv_st.dma_line = sv_st.dma_lines = 0;
+	sv_st.dma_line = ring_dma_line;
+	sv_st.dma_lines = ring_dma_lines;
 	full[0] = 0;
 	(void)power(full, sizeof(full), true, &ring_tb, &ring_sv);
 	ring_mode = false;
@@ -1075,7 +1080,16 @@ ring_tables(void)
 	if ((why = load_table(CAM_SV_TABLE, want, &ring_sv, cam_sv_parse, text, sizeof(text))) != NULL) {
 		return why;
 	}
-	return cam_sv_geom(&ring_sv, &ring.g) && cam_ring_fits(&ring.g) ? NULL : "its frame doesn't fit the ring";
+	if (!cam_sv_geom(&ring_sv, &ring.g)) {
+		return "no grab window";
+	}
+	arg[0] = 0;
+	ring_dma_line = ring_dma_lines = 0;
+	if (PE_parse_boot_argn("mp_cam_dma", arg, sizeof(arg)) && (!cam_sv_size_arg(arg, &ring_dma_line,
+	    &ring_dma_lines) || !cam_sv_shrink(&ring.g, ring_dma_line, ring_dma_lines))) {
+		return "mp_cam_dma isn't LINExLINES within the grab window";
+	}
+	return cam_ring_fits(&ring.g) ? NULL : "its frame doesn't fit the ring";
 }
 
 /* The first open starts step 5 (after a stopping one has ended); a fault keeps it off until reboot. */
@@ -1140,9 +1154,9 @@ ring_head(struct cam_frame_head *h, uint64_t seq, uint64_t time, const struct ca
 	memset(h, 0, sizeof(*h));
 	memcpy(h->magic, CAM_FRAME_MAGIC, sizeof(h->magic));
 	h->header_bytes = sizeof(*h);
-	h->width = g->line * 8 / 10;
+	h->width = ring_dma_line != 0 ? g->line : g->line * 8 / 10;
 	h->height = g->lines;
-	h->stride = g->stride;
+	h->stride = ring_dma_line != 0 ? cam_raw10_bytes(g->line) : g->stride;
 	h->format = CAM_FRAME_RAW10;
 	h->bayer = CAM_FRAME_GRBG;
 	h->black = 64;
@@ -1171,6 +1185,8 @@ cam_node_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	struct cam_frame_head h;
 	struct cam_jn1_ae ae;
 	struct cam_sv_geom g;
+	const uint8_t *src;
+	uint8_t line10[3000];   /* a repacked line: 2400 samples, the widest 8-bit DMA line hs_video's window allows */
 	uint64_t seq, time, t0 = mach_absolute_time(), ns;
 	uint32_t slot;
 	struct timespec ts;
@@ -1221,8 +1237,18 @@ cam_node_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	if ((err = uiomove((caddr_t)&h, sizeof(h), uio)) != 0) {
 		return err;
 	}
-	return uiomove((caddr_t)(cam_buf + (vm_offset_t)slot * cam_ring_slot_bytes(&g)),
-	           (int)MIN((user_ssize_t)(g.stride * g.lines), uio_resid(uio)), uio);
+	src = (const uint8_t *)(cam_buf + (vm_offset_t)slot * cam_ring_slot_bytes(&g));
+	if (ring_dma_line != 0 && cam_raw10_bytes(g.line) > sizeof(line10)) {
+		return EIO;
+	}
+	if (ring_dma_line == 0) {
+		return uiomove((caddr_t)src, (int)MIN((user_ssize_t)(g.stride * g.lines), uio_resid(uio)), uio);
+	}
+	for (uint32_t y = 0; err == 0 && y < g.lines && uio_resid(uio) > 0; y++) {
+		cam_pack8to10(src + (size_t)y * g.stride, g.line, line10);
+		err = uiomove((caddr_t)line10, (int)MIN((user_ssize_t)cam_raw10_bytes(g.line), uio_resid(uio)), uio);
+	}
+	return err;
 }
 
 /* An exposure command, kept for after the next SOF; other commands aren't there. */
