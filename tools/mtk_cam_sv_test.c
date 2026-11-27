@@ -291,6 +291,31 @@ main(int argc, char **argv)
 	assert(sh.guard == 1);
 	free(buf);
 
+	/* step 5's ring: hs_video's 1920 x 1080 RAW10 four times; the slot to enqueue from RCNT, the one done from WCNT */
+	{
+		const struct cam_sv_geom hs = { 2400, 2400, 1080 };
+		struct cam_sv_state rs = { .enq = 0x11 };
+		uint32_t slot = 9;
+
+		assert(cam_ring_slot_bytes(&hs) == 0x279000 && cam_ring_fits(&hs) && !cam_ring_fits(&g));
+		reset_fake();
+		f.reg[SV_FBC_CTL2 / 4] = 0x00010001;    /* after setup's enqueue of slot 0, as at Android's first SOF */
+		assert(cam_ring_sof(&io, &rs, pa, &hs, &slot) == 1 && slot == 1);
+		assert(f.reg[SV_IMGO_BASE / 4] == (uint32_t)pa + 0x279000 && f.reg[SV_IMGO_FBC / 4] == 0x11);
+		assert(at(SV_IMGO_BASE, 1, 0) < at(SV_IMGO_FBC, 1, 0));
+		reset_fake();
+		f.reg[SV_FBC_CTL2 / 4] = 0x00020002;    /* two held: nothing */
+		assert(cam_ring_sof(&io, &rs, pa, &hs, &slot) == 0 && f.nev == 1);
+		f.reg[SV_FBC_CTL2 / 4] = 0x00010203;    /* WCNT 2: slot 1 just written */
+		assert(cam_ring_done(&io, &slot) && slot == 1);
+		f.reg[SV_FBC_CTL2 / 4] = 0x00010001;    /* WCNT wrapped to 0: slot 255 % 4 */
+		assert(cam_ring_done(&io, &slot) && slot == 3);
+		f.reg[SV_FBC_CTL2 / 4] = 0x000101ff;    /* RCNT 255: slot 3 */
+		assert(cam_ring_sof(&io, &rs, pa, &hs, &slot) == 1 && slot == 3);
+	}
+	assert(sizeof(struct cam_frame_head) == 120 && offsetof(struct cam_frame_head, sequence) == 40 &&
+	    offsetof(struct cam_frame_head, focus) == 96 && sizeof(struct cam_cmd) == 24);
+
 	printf("mtk_cam_sv: ok\n");
 	if (argc > 1) {
 		FILE *fp = fopen(argv[1], "rb");

@@ -496,4 +496,39 @@ cam_jn1_setup(const struct cam_jn1_io *io, uint32_t mode, char *out, size_t len,
 	*op = s.o;
 	return bad == 0;
 }
+
+/*
+ * Step 6's exposure commands, in hs_video at 30 fps (realme's s5kjn1mipiraw_Sensor.c): lines of 4256 / 600 MHz
+ * (:187-188), the frame never shorter than the 4699 lines step 2 sets (one pixel a clock through camsv3 holds no more
+ * than 30 fps), at most 0xffff (:276); exposure 4 (:273) to frame - 8 (:267); gain register = MediaTek gain / 2
+ * (:822-826), 1x to 64x of BASEGAIN 0x40 (:268-269): 0x20 to 0x800. Written as set_shutter_frame_length and set_gain
+ * write them: 0x0340, 0x0202, then 0x0204.
+ */
+#define JN1_HS_LINE_NS          7093u
+#define JN1_HS_FRAME_LINES      0x125bu
+#define JN1_FRAME_LINES_MAX     0xffffu
+#define JN1_MARGIN              8u
+#define JN1_MIN_SHUTTER         4u
+#define JN1_GAIN_UNITY          0x20u
+#define JN1_GAIN_MAX            0x800u
+
+struct cam_jn1_ae {
+	uint32_t lines, gain, frame_lines;
+};
+
+/* A command's a (lines), b (gain), c (frame lines, 0: the shortest that holds the exposure), within the limits. */
+static inline struct cam_jn1_ae
+cam_jn1_ae_clamp(uint32_t lines, uint32_t gain, uint32_t frame_lines)
+{
+	struct cam_jn1_ae ae;
+	uint32_t want = frame_lines != 0 ? frame_lines : lines > JN1_FRAME_LINES_MAX - JN1_MARGIN ? JN1_FRAME_LINES_MAX :
+	    lines + JN1_MARGIN;
+
+	ae.frame_lines = want < JN1_HS_FRAME_LINES ? JN1_HS_FRAME_LINES : want > JN1_FRAME_LINES_MAX ?
+	    JN1_FRAME_LINES_MAX : want;
+	ae.lines = lines < JN1_MIN_SHUTTER ? JN1_MIN_SHUTTER : lines > ae.frame_lines - JN1_MARGIN ?
+	    ae.frame_lines - JN1_MARGIN : lines;
+	ae.gain = gain < JN1_GAIN_UNITY ? JN1_GAIN_UNITY : gain > JN1_GAIN_MAX ? JN1_GAIN_MAX : gain;
+	return ae;
+}
 #endif

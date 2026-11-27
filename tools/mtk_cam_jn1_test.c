@@ -253,6 +253,19 @@ main(void)
 	reset();
 	assert(run() && strstr(out, "preview: 315 of 315"));
 
+	/* step 5's exposure commands */
+	{
+		struct cam_jn1_ae ae = cam_jn1_ae_clamp(1, 5, 100);
+
+		assert(ae.frame_lines == 4699 && ae.lines == 4 && ae.gain == 0x20);
+		ae = cam_jn1_ae_clamp(99999, 0xffff, 0);
+		assert(ae.frame_lines == 0xffff && ae.lines == 0xffff - 8 && ae.gain == 0x800);
+		ae = cam_jn1_ae_clamp(6000, 0x40, 0);   /* longer than the mode's frame: the frame grows to hold it */
+		assert(ae.frame_lines == 6008 && ae.lines == 6000 && ae.gain == 0x40);
+		ae = cam_jn1_ae_clamp(5000, 0x40, 4699);        /* a frame given: the exposure fits it */
+		assert(ae.frame_lines == 4699 && ae.lines == 4691);
+		assert(JN1_HS_FRAME_LINES == 4699 && JN1_HS_LINE_NS * 4699ull / 1000 == 33330);
+	}
 	printf("mtk_cam_jn1: ok\n");
 	return 0;
 }

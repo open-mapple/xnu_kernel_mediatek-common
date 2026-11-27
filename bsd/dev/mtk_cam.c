@@ -26,6 +26,13 @@
  *    (mtk_cam_sv.h), its DMA into CAM_BUF_SIZE bytes allocated at boot; the stream starts only if the DMA's address
  *    and sizes read back as set. One frame, then all of it off; the frame's shape is logged (never its content) and
  *    the frame written to CAM_FRAME_FILE.
+ * 5  /dev/mapple-camera (mobile's: cameracaptured opens it), in hs_video only: its first open runs step 4 with the
+ *    tables in mp_cam_rx and mp_cam_sv (their FNVs), and camsv3 then keeps writing frames into a ring of
+ *    CAM_RING_SLOTS in the same buffer, each slot enqueued after a SOF as Android does; a read gives the newest
+ *    frame not read yet (struct cam_frame_head, then its bytes), a write an exposure command within realme's limits
+ *    (mtk_cam_jn1.h), applied after the next SOF and read back. The last close, no read for RING_IDLE_MS or no frame
+ *    for RING_DONE_MS ends it, and then all of it goes off as after step 4's frame; the last two are faults, after
+ *    which reads and opens fail with EIO until reboot. While it streams, the link's camera commands do nothing.
  * The USB link's "cam macro" (from step 1, mp_cam_steps >= 2): the GC02M1 macro powered up in realme's sequence on
  *    the JN1's LDO7 and LDO3 (mtk_cam_ldo.h), its MCLK (GPIO142) and RST (GPIO22) as step 1's, its chip ID read on
  *    I2C8 (registers 0xF0 and 0xF1, expect 02 e0), and all of it off again in reverse. Nothing is written to the
@@ -38,6 +45,10 @@
 #include <kern/locks.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
+#include <miscfs/devfs/devfs.h>
+#include <sys/conf.h>
+#include <sys/proc.h>
+#include <sys/uio.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
 #include <sys/systm.h>
@@ -83,6 +94,11 @@ void mtk_cam_link(const char *args, char *out, size_t outLen);                  
 #define SENINF1_MUX_IRQ  0x1a004d18u
 #define FRAME_END_MS    40
 #define MACRO_BUS       8
+#define CAM_NODE_UID    501     /* mobile: cameracaptured's user */
+#define RING_READ_MS    1000    /* a read waits this long for a new frame, then EAGAIN */
+#define RING_IDLE_MS    2000
+#define RING_DONE_MS    1000    /* a frame is 33 ms; the longest exposure command makes it 0xffff lines, 465 ms */
+#define RING_ERRS       ((1u << 4) | (1u << 5) | (1u << 16) | (1u << 17))      /* TG_ERR, GBERR, IMGO_ERR, OVERRUN */
 #define GC02M1_ID       0x02e0  /* kd_imgsensor.h GC02M1_SENSOR_ID, at 0xF0 (high) and 0xF1 */
 #define JN1_BOOT_MS     10      /* on top of MCLK's 2 ms: Android reads the ID ~6 ms after MCLK, the Hot 20 ~13 ms */
 #define MT6781_CAM_RST_LOW      0       /* mt6781_cam.h */
@@ -101,6 +117,20 @@ static char boot_line[2048];
 static vm_offset_t cam_buf;     /* step 4's DMA buffer, allocated at boot with mp_cam_steps >= 5, never freed */
 static uint64_t cam_buf_pa;
 static bool frame_taken;
+
+enum { RING_OFF, RING_UP, RING_STOPPING };
+static LCK_MTX_DECLARE(ring_lock, &cam_grp);
+static struct {
+	int state;
+	bool stop, fault, ae_new;
+	uint32_t slot;
+	uint64_t seq, read_seq, time, last_read;
+	struct cam_jn1_ae ae, frame_ae, pending;
+	struct cam_sv_geom g;
+} ring;                         /* under ring_lock; step 5's thread owns everything else, under cam_lock */
+static bool ring_mode;          /* rx_stream streams into the ring instead of taking one frame */
+static bool ring_ran;
+static struct cam_rx_tbl ring_tb, ring_sv;
 
 /* RST of the four sensors, the LDO chip's enable, their MCLK pins (CMMCLKn: mode 1, GPIO60 mode 3), I2C2 and I2C4 */
 static const struct {
@@ -450,6 +480,145 @@ frame_teardown(char *out, size_t len, size_t *op)
 	*op = o;
 }
 
+/* A long output to the kernel log, a line at a time. */
+static void
+log_lines(const char *full)
+{
+	const char *line, *nl;
+
+	for (line = full; *line != 0; line = nl + 1) {
+		if ((nl = strchr(line, '\n')) == NULL) {
+			printf("%s\n", line);
+			break;
+		}
+		printf("%.*s\n", (int)(nl - line), line);
+	}
+}
+
+/* A JN1 register of two bytes written and read back. */
+static bool
+jn1_wr16(const struct cam_jn1_io *jio, uint16_t reg, uint32_t val)
+{
+	uint8_t b[2];
+
+	return jio->wr(jio->ctx, reg, (uint16_t)val, 2) && jio->rd(jio->ctx, reg, b, 2) && ((uint32_t)b[0] << 8 | b[1]) == val;
+}
+
+static uint32_t
+jn1_rd16(const struct cam_jn1_io *jio, uint16_t reg)
+{
+	uint8_t b[2] = { 0, 0 };
+
+	(void)jio->rd(jio->ctx, reg, b, 2);
+	return (uint32_t)b[0] << 8 | b[1];
+}
+
+/*
+ * Step 5, with camsv3's TG on and the JN1 streaming: every millisecond camsv3's interrupt status; after a SOF the next
+ * slot enqueued and a pending exposure command written; at PASS1_DONE the slot invalidated and handed to readers.
+ * Until the last close, a fault or no read; then the TG off and rx_stream undoes the rest.
+ */
+static void
+ring_run(const struct cam_jn1_io *jio, const struct cam_rx_tbl *sv, char *out, size_t len, size_t *op)
+{
+	struct cam_sv_geom g;
+	struct cam_jn1_ae ae, cmd;
+	uint32_t v, slot, bytes, ints = 0, errs = 0, frames = 0, enqueued = 0, cmds = 0, unread = 0;
+	uint64_t last_done = mach_absolute_time();
+	const char *why = NULL;
+	size_t o = *op;
+	bool stop, idle, have;
+	int r;
+
+	ring_ran = true;
+	log_lines(out);         /* steps 1-4 so far, before a stream of unknown length; the rest of the output follows */
+	o = 0;
+	out[0] = 0;
+	(void)cam_sv_geom(sv, &g);
+	bytes = cam_ring_slot_bytes(&g);
+	ae.frame_lines = jn1_rd16(jio, 0x0340);
+	ae.lines = jn1_rd16(jio, 0x0202);
+	ae.gain = jn1_rd16(jio, 0x0204);
+	lck_mtx_lock(&ring_lock);
+	ring.ae = ring.frame_ae = ae;
+	ring.last_read = last_done;
+	lck_mtx_unlock(&ring_lock);
+	printf("cam: step 5: streaming %u x %u into %u slots of %u bytes; frame %u lines, exposure %u, gain %#x\n",
+	    g.line * 8 / 10, g.lines, CAM_RING_SLOTS, bytes, ae.frame_lines, ae.lines, ae.gain);
+	for (;;) {
+		delay_for_interval(1, NSEC_PER_MSEC);
+		if (!sv_rw(NULL, false, SV_INT_STATUS, &v)) {
+			why = "camsv3 not readable";
+			break;
+		}
+		ints |= v;
+		errs += (v & RING_ERRS) != 0;
+		if (v & SV_SOF) {
+			if ((r = cam_ring_sof(&sv_io, &sv_st, cam_buf_pa, &g, &slot)) < 0) {
+				why = "an enqueue failed";
+				break;
+			}
+			enqueued += (uint32_t)r;
+			lck_mtx_lock(&ring_lock);
+			have = ring.ae_new;
+			cmd = ring.pending;
+			ring.ae_new = false;
+			lck_mtx_unlock(&ring_lock);
+			if (have) {
+				cmds++;
+				if (!jn1_wr16(jio, 0x0340, cmd.frame_lines) || !jn1_wr16(jio, 0x0202, cmd.lines) ||
+				    !jn1_wr16(jio, 0x0204, cmd.gain)) {
+					why = "an exposure command didn't read back";
+					break;
+				}
+				lck_mtx_lock(&ring_lock);
+				ring.ae = cmd;
+				lck_mtx_unlock(&ring_lock);
+			}
+		}
+		if (v & SV_PASS1_DONE) {
+			if (!cam_ring_done(&sv_io, &slot)) {
+				why = "camsv3 not readable";
+				break;
+			}
+			flush_dcache64((addr64_t)(cam_buf_pa + (uint64_t)slot * bytes), bytes, TRUE);
+			frames++;
+			last_done = mach_absolute_time();
+			lck_mtx_lock(&ring_lock);
+			unread += ring.seq != ring.read_seq;
+			ring.slot = slot;
+			ring.seq++;
+			ring.time = last_done;
+			ring.frame_ae = ring.ae;
+			ring.g = g;
+			wakeup(&ring.seq);
+			lck_mtx_unlock(&ring_lock);
+		}
+		lck_mtx_lock(&ring_lock);
+		stop = ring.stop;
+		idle = ms_since(ring.last_read) > RING_IDLE_MS;
+		lck_mtx_unlock(&ring_lock);
+		if (stop) {
+			break;
+		}
+		why = idle ? "no read for 2 s" : ms_since(last_done) > RING_DONE_MS ? "no frame for 1 s" : NULL;
+		if (why != NULL) {
+			break;
+		}
+	}
+	v = 0;
+	(void)sv_rw(NULL, true, SV_TG_VF_CON, &v);
+	(void)sv_rw(NULL, false, SV_FBC_CTL2, &v);
+	lck_mtx_lock(&ring_lock);
+	ring.fault = why != NULL;
+	wakeup(&ring.seq);
+	lck_mtx_unlock(&ring_lock);
+	say("cam: step 5: %u frames, %u enqueues, %u not read before the next; %u exposure commands; interrupt bits seen "
+	    "%#x, %u polls with an error bit; FBC %08x at the end; %s%s\n", frames, enqueued, unread, cmds, ints, errs, v,
+	    why != NULL ? "FAULT: " : "stopped by the last close", why != NULL ? why : "");
+	*op = o;
+}
+
 static void
 rx_stream(const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv, const struct cam_jn1_io *jio, char *out,
     size_t len, size_t *op)
@@ -482,7 +651,9 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv, const struct
 		jio->wait_ms(jio->ctx, 5);
 		say("cam: step 3: stream on: %s\n", sent ? "0x0100 <- 01" : "0x0100 <- 01 not answered");
 		streamed = true;
-		if (sent && sv != NULL) {
+		if (sent && sv != NULL && ring_mode) {
+			ring_run(jio, sv, out, len, &o);
+		} else if (sent && sv != NULL) {
 			frame_capture(jio, sv_fc0, sv_fbc0, out, len, &o);
 		}
 		for (k = 0; sent && sv == NULL && k < STREAM_SAMPLES; k++) {
@@ -835,13 +1006,7 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 		    "the guard%s; %s: %s\n", sh.lines, sh.first, sh.last, sh.min, sh.max, g.line, sh.beyond, sh.slot,
 		    sh.guard, sh.guard ? " (WRITTEN PAST THE SLOT)" : "", CAM_FRAME_FILE, err ? "NOT WRITTEN" : "written");
 	}
-	for (line = full; *line != 0; line = nl + 1) {
-		if ((nl = strchr(line, '\n')) == NULL) {
-			printf("%s\n", line);
-			break;
-		}
-		printf("%.*s\n", (int)(nl - line), line);
-	}
+	log_lines(full);
 	n = strlen(full);
 	line = full;
 	if (n + 100 > outLen) {
@@ -850,6 +1015,237 @@ stream_cmd(const char *arg, bool frame, char *out, size_t outLen)
 	}
 	snprintf(out, outLen, "%s%s", line == full ? "" : "cam: (the whole output is in the kernel log; its end:)\n", line);
 }
+
+/* Step 5's thread: steps 1-4 with the ring, under cam_lock, then off. */
+static void
+ring_thread(__unused void *arg, __unused wait_result_t w)
+{
+	static char full[32768];
+
+	lck_mtx_lock(&cam_lock);
+	ring_mode = true;
+	ring_ran = false;
+	full[0] = 0;
+	(void)power(full, sizeof(full), true, &ring_tb, &ring_sv);
+	ring_mode = false;
+	lck_mtx_unlock(&cam_lock);
+	log_lines(full);
+	lck_mtx_lock(&ring_lock);
+	ring.fault = ring.fault || (!ring_ran && !ring.stop);
+	ring.state = RING_OFF;
+	wakeup(&ring.state);
+	wakeup(&ring.seq);
+	lck_mtx_unlock(&ring_lock);
+	thread_terminate(current_thread());
+}
+
+/* The tables named by mp_cam_rx and mp_cam_sv, read and checked as the link's "cam frame" does; NULL if they are. */
+static const char *
+ring_tables(void)
+{
+	static char text[CAM_RX_MAX * 20 + 1];
+	char arg[16] = "";
+	const char *a = arg, *why;
+	uint32_t want = 0, i;
+
+	if (!PE_parse_boot_argn("mp_cam_rx", arg, sizeof(arg)) || !fnv_arg(&a, &want)) {
+		return "no mp_cam_rx";
+	}
+	if ((why = load_table(CAM_RX_TABLE, want, &ring_tb, cam_rx_parse, text, sizeof(text))) != NULL) {
+		return why;
+	}
+	for (i = 0; i < ring_tb.n; i++) {
+		if (!mt6781_cam_rx_allowed_pa(ring_tb.addr[i])) {
+			return "an address outside the receiver's";
+		}
+	}
+	a = arg;
+	if (!PE_parse_boot_argn("mp_cam_sv", arg, sizeof(arg)) || !fnv_arg(&a, &want)) {
+		return "no mp_cam_sv";
+	}
+	if ((why = load_table(CAM_SV_TABLE, want, &ring_sv, cam_sv_parse, text, sizeof(text))) != NULL) {
+		return why;
+	}
+	return cam_sv_geom(&ring_sv, &ring.g) && cam_ring_fits(&ring.g) ? NULL : "its frame doesn't fit the ring";
+}
+
+/* The first open starts step 5 (after a stopping one has ended); a fault keeps it off until reboot. */
+static int
+cam_node_open(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	struct timespec ts = { 0, 100 * NSEC_PER_MSEC };
+	const char *why;
+	thread_t t;
+	int err = 0;
+
+	if (steps < 6 || jn1_mode != JN1_HS_VIDEO || cam_buf == 0) {
+		return ENODEV;
+	}
+	lck_mtx_lock(&ring_lock);
+	for (int k = 0; k < 50 && ring.state == RING_STOPPING; k++) {
+		(void)msleep(&ring.state, &ring_lock, PZERO, "camoff", &ts);
+	}
+	if (ring.fault) {
+		err = EIO;
+	} else if (ring.state == RING_STOPPING) {
+		err = EBUSY;
+	} else if (ring.state == RING_OFF) {
+		if ((why = ring_tables()) != NULL) {
+			printf("cam: step 5: %s: not started\n", why);
+			err = ENXIO;
+		} else {
+			ring.stop = ring.ae_new = false;
+			ring.seq = ring.read_seq = 0;
+			ring.last_read = mach_absolute_time();
+			ring.state = RING_UP;
+			if (kernel_thread_start(ring_thread, NULL, &t) == KERN_SUCCESS) {
+				thread_deallocate(t);
+			} else {
+				ring.state = RING_OFF;
+				err = ENOMEM;
+			}
+		}
+	}
+	lck_mtx_unlock(&ring_lock);
+	return err;
+}
+
+/* The last close. */
+static int
+cam_node_close(__unused dev_t dev, __unused int flags, __unused int type, __unused struct proc *p)
+{
+	lck_mtx_lock(&ring_lock);
+	if (ring.state == RING_UP) {
+		ring.stop = true;
+		ring.state = RING_STOPPING;
+		wakeup(&ring.seq);
+	}
+	lck_mtx_unlock(&ring_lock);
+	return 0;
+}
+
+static void
+ring_head(struct cam_frame_head *h, uint64_t seq, uint64_t time, const struct cam_jn1_ae *ae,
+    const struct cam_sv_geom *g)
+{
+	memset(h, 0, sizeof(*h));
+	memcpy(h->magic, CAM_FRAME_MAGIC, sizeof(h->magic));
+	h->header_bytes = sizeof(*h);
+	h->width = g->line * 8 / 10;
+	h->height = g->lines;
+	h->stride = g->stride;
+	h->format = CAM_FRAME_RAW10;
+	h->bayer = CAM_FRAME_GRBG;
+	h->black = 64;
+	h->sequence = seq;
+	h->time = time;
+	h->exposure_lines = ae->lines;
+	h->line_ns = JN1_HS_LINE_NS;
+	h->gain = ae->gain;
+	h->gain_unity = JN1_GAIN_UNITY;
+	h->gain_max = JN1_GAIN_MAX;
+	h->frame_lines = ae->frame_lines;
+	h->frame_lines_min = JN1_HS_FRAME_LINES;
+	h->frame_lines_max = JN1_FRAME_LINES_MAX;
+	h->margin = JN1_MARGIN;
+	h->sensor = CAM_FRAME_WIDE;
+	h->focus = CAM_FRAME_NO_FOCUS;
+}
+
+/*
+ * A buffer of the header's size: the header, at once. Otherwise the newest frame not read yet, waited for up to
+ * RING_READ_MS (EAGAIN): its header, then as many of its bytes as fit.
+ */
+static int
+cam_node_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	struct cam_frame_head h;
+	struct cam_jn1_ae ae;
+	struct cam_sv_geom g;
+	uint64_t seq, time, t0 = mach_absolute_time(), ns;
+	uint32_t slot;
+	struct timespec ts;
+	int err = 0;
+
+	if (uio_resid(uio) < (user_ssize_t)sizeof(h)) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&ring_lock);
+	if (ring.fault) {
+		lck_mtx_unlock(&ring_lock);
+		return EIO;
+	}
+	if (uio_resid(uio) == (user_ssize_t)sizeof(h)) {
+		ring_head(&h, ring.seq, ring.time, &ring.ae, &ring.g);
+		lck_mtx_unlock(&ring_lock);
+		return uiomove((caddr_t)&h, sizeof(h), uio);
+	}
+	ring.last_read = t0;
+	while (err == 0 && ring.state == RING_UP && !ring.fault && ring.seq == ring.read_seq) {
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		if (ns >= RING_READ_MS * NSEC_PER_MSEC) {
+			err = EAGAIN;
+			break;
+		}
+		ns = RING_READ_MS * NSEC_PER_MSEC - ns;
+		ts.tv_sec = (long)(ns / NSEC_PER_SEC);
+		ts.tv_nsec = (long)(ns % NSEC_PER_SEC);
+		err = msleep(&ring.seq, &ring_lock, PCATCH | PZERO, "camrd", &ts);
+		err = err == EWOULDBLOCK ? EAGAIN : err;
+	}
+	if (err == 0 && ring.fault) {
+		err = EIO;
+	} else if (err == 0 && ring.seq == ring.read_seq) {
+		err = EAGAIN;
+	}
+	seq = ring.read_seq = ring.seq;
+	slot = ring.slot;
+	time = ring.time;
+	ae = ring.frame_ae;
+	g = ring.g;
+	ring.last_read = mach_absolute_time();
+	lck_mtx_unlock(&ring_lock);
+	if (err != 0) {
+		return err;
+	}
+	ring_head(&h, seq, time, &ae, &g);
+	if ((err = uiomove((caddr_t)&h, sizeof(h), uio)) != 0) {
+		return err;
+	}
+	return uiomove((caddr_t)(cam_buf + (vm_offset_t)slot * cam_ring_slot_bytes(&g)),
+	           (int)MIN((user_ssize_t)(g.stride * g.lines), uio_resid(uio)), uio);
+}
+
+/* An exposure command, kept for after the next SOF; other commands aren't there. */
+static int
+cam_node_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	struct cam_cmd c;
+	struct cam_jn1_ae ae;
+	int err;
+
+	if (uio_resid(uio) < (user_ssize_t)sizeof(c)) {
+		return EINVAL;
+	}
+	if ((err = uiomove((caddr_t)&c, sizeof(c), uio)) != 0) {
+		return err;
+	}
+	if (c.command != CAM_CMD_EXPOSURE) {
+		return ENOTSUP;
+	}
+	ae = cam_jn1_ae_clamp(c.a, c.b, c.c);
+	lck_mtx_lock(&ring_lock);
+	ring.pending = ae;
+	ring.ae_new = true;
+	lck_mtx_unlock(&ring_lock);
+	return 0;
+}
+
+static const struct cdevsw cam_cdevsw = {
+	.d_open = cam_node_open, .d_close = cam_node_close, .d_read = cam_node_read, .d_write = cam_node_write,
+	.d_ioctl = eno_ioctl, .d_stop = eno_stop, .d_reset = eno_reset, .d_select = eno_select, .d_mmap = eno_mmap,
+	.d_strategy = eno_strat, .d_type = 0
+};
 
 void
 mtk_cam_link(const char *args, char *out, size_t outLen)
@@ -869,6 +1265,13 @@ mtk_cam_link(const char *args, char *out, size_t outLen)
 		    pwr || init || stream || frame || mac ? "powered" : "read");
 		return;
 	}
+	lck_mtx_lock(&ring_lock);
+	if (ring.state != RING_OFF) {
+		lck_mtx_unlock(&ring_lock);
+		snprintf(out, outLen, "cam: step 5 is streaming to /dev/mapple-camera: nothing done\n");
+		return;
+	}
+	lck_mtx_unlock(&ring_lock);
 	lck_mtx_lock(&cam_lock);
 	if (stream || frame) {
 		stream_cmd(args + (frame ? 5 : 6), frame, out, outLen);
@@ -915,9 +1318,9 @@ mtk_cam_start(void)
 	if (record == 0) {
 		steps = 0;
 	}
-	if (steps > 5) {
-		printf("cam: mp_cam_steps=%u: only steps 0 to 4 are there, taken as 5\n", steps);
-		steps = 5;
+	if (steps > 6) {
+		printf("cam: mp_cam_steps=%u: only steps 0 to 5 are there, taken as 6\n", steps);
+		steps = 6;
 	}
 	printf("cam: mp_cam_steps=%u%s, JN1 mode %s\n", steps, record == 0 ? " (safe boot)" : "",
 	    cam_jn1_modes[jn1_mode].name);
@@ -931,6 +1334,12 @@ mtk_cam_start(void)
 		}
 		printf("cam: step 4: buffer %u bytes at %#llx%s\n", CAM_BUF_SIZE, (unsigned long long)cam_buf_pa,
 		    cam_buf ? "" : ": NOT ALLOCATED");
+	}
+	if (steps >= 6 && cam_buf != 0) {
+		int major = cdevsw_add(-1, &cam_cdevsw);
+
+		printf("cam: step 5: /dev/mapple-camera %s (major %d)\n", major >= 0 && devfs_make_node(makedev(major, 0),
+		    DEVFS_CHAR, CAM_NODE_UID, CAM_NODE_UID, 0600, "mapple-camera") != NULL ? "made" : "NOT MADE", major);
 	}
 	if (steps >= 1 && kernel_thread_start(boot_status, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);

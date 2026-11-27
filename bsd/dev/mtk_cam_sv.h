@@ -72,6 +72,7 @@ struct cam_sv_io {
 /* What setup changed, for teardown to put back. */
 struct cam_sv_state {
 	uint32_t stage, mux[CAM_MUX_WORDS], module_en, fbc;     /* mux: cam mux 5's OPT, CHK0, CHK1, then CTRL1 */
+	uint32_t enq;                                           /* the table's IMGO_FBC enqueue word, 0 without one */
 };
 
 enum { SV_NOTHING, SV_MUX, SV_RESET, SV_WRITTEN };
@@ -270,6 +271,7 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 			    back == ours[i].val ? "" : " NOT AS WRITTEN");
 		}
 	}
+	st->enq = has_enq ? enq : 0;
 	if (has_enq) {
 		uint32_t c2 = 0;
 
@@ -296,6 +298,82 @@ cam_sv_setup(const struct cam_rx_tbl *tb, const struct cam_sv_io *io, uint64_t b
 		return ok;
 	}
 }
+
+/*
+ * Step 6's ring: CAM_RING_SLOTS frames one after another from the buffer's start, each page-aligned. Setup enqueued
+ * slot 0. As Android runs it (run 118's watch of camsv2): after each SOF the next slot's address goes to IMGO_BASE
+ * (double-buffered, taken at the next SOF) and is enqueued, keeping FBC at most two buffers; each PASS1_DONE leaves
+ * one. FBC_CTL2 counts both: RCNT the enqueues, WCNT the frames written, so slots follow from them.
+ */
+#define SV_SOF                  (1u << 6)       /* SV_SOF_INT_ST, realme's cameraisp mt6853 cam_regs.h:171 */
+#define CAM_RING_SLOTS          4u
+
+static inline uint32_t
+cam_ring_slot_bytes(const struct cam_sv_geom *g)
+{
+	return (g->stride * g->lines + 0xfffu) & ~0xfffu;
+}
+
+static inline bool
+cam_ring_fits(const struct cam_sv_geom *g)
+{
+	return g->lines != 0 && CAM_RING_SLOTS * (uint64_t)cam_ring_slot_bytes(g) <= CAM_BUF_FRAME_AREA;
+}
+
+/* At SOF: the next slot (RCNT's) enqueued if FBC holds fewer than two. 1 enqueued, 0 not needed, -1 a failed access. */
+static inline int
+cam_ring_sof(const struct cam_sv_io *io, const struct cam_sv_state *st, uint64_t buf_pa, const struct cam_sv_geom *g,
+    uint32_t *slot)
+{
+	uint32_t c2, v;
+
+	if (!io->sv(io->ctx, false, SV_FBC_CTL2, &c2)) {
+		return -1;
+	}
+	if (((c2 >> 16) & 0x1ff) >= 2) {
+		return 0;
+	}
+	*slot = (c2 & 0xff) % CAM_RING_SLOTS;
+	return cam_sv_wr(io, SV_IMGO_BASE, (uint32_t)(buf_pa + (uint64_t)*slot * cam_ring_slot_bytes(g)), &v) &&
+	       cam_sv_wr(io, SV_IMGO_FBC, st->enq, &v) ? 1 : -1;
+}
+
+/* At PASS1_DONE: the slot just written (WCNT's last; 256 is a multiple of CAM_RING_SLOTS). */
+static inline bool
+cam_ring_done(const struct cam_sv_io *io, uint32_t *slot)
+{
+	uint32_t c2;
+
+	if (!io->sv(io->ctx, false, SV_FBC_CTL2, &c2)) {
+		return false;
+	}
+	*slot = (((c2 >> 8) & 0xff) + 0xff) % CAM_RING_SLOTS;
+	return true;
+}
+
+/*
+ * What a read of /dev/mapple-camera gives before the frame's bytes, and what a write gives: the layout of
+ * mapple_userland's camera/redwood_camera.h (capture.dylib's), which must stay the same.
+ */
+#define CAM_FRAME_MAGIC         "RWFRAME1"
+#define CAM_FRAME_RAW10         1u
+#define CAM_FRAME_GRBG          1u              /* SENSOR_OUTPUT_FORMAT_RAW_4CELL_BAYER_Gr, realme's driver :318 */
+#define CAM_FRAME_WIDE          1u
+#define CAM_FRAME_NO_FOCUS      0xffffffffu
+#define CAM_CMD_EXPOSURE        1u
+
+struct cam_frame_head {
+	char magic[8];
+	uint32_t header_bytes, width, height, stride, format, bayer, black;
+	uint64_t sequence, time;
+	uint32_t exposure_lines, line_ns, gain, gain_unity, gain_max, frame_lines, frame_lines_min, frame_lines_max;
+	uint32_t margin, sensor, focus, reserved[5];
+};
+_Static_assert(sizeof(struct cam_frame_head) == 120, "capture.dylib's struct redwood_camera_frame");
+
+struct cam_cmd {
+	uint32_t command, bytes, a, b, c, d;
+};
 
 /* Back to how setup found it, as far as setup got: TG off, MODULE_EN and FBC back, camsv3 reset, cam mux 5 back. */
 static inline void
