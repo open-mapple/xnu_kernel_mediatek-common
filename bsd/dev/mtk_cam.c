@@ -548,7 +548,7 @@ ring_run(const struct cam_jn1_io *jio, const struct cam_rx_tbl *sv, char *out, s
 	ring.last_read = last_done;
 	lck_mtx_unlock(&ring_lock);
 	printf("cam: step 5: streaming %u x %u into %u slots of %u bytes; frame %u lines, exposure %u, gain %#x\n",
-	    g.line * 8 / 10, g.lines, CAM_RING_SLOTS, bytes, ae.frame_lines, ae.lines, ae.gain);
+	    ring_dma_line != 0 ? g.line : g.line * 8 / 10, g.lines, CAM_RING_SLOTS, bytes, ae.frame_lines, ae.lines, ae.gain);
 	for (;;) {
 		delay_for_interval(1, NSEC_PER_MSEC);
 		if (!sv_rw(NULL, false, SV_INT_STATUS, &v)) {
@@ -1119,6 +1119,10 @@ cam_node_open(__unused dev_t dev, __unused int flags, __unused int type, __unuse
 		} else {
 			ring.stop = ring.ae_new = false;
 			ring.seq = ring.read_seq = 0;
+			/* until the stream reads them back: what step 2 leaves (0x0340, 0x0202) and the gain it reads (0x20) */
+			ring.ae.frame_lines = JN1_HS_FRAME_LINES;
+			ring.ae.lines = 0x100;
+			ring.ae.gain = JN1_GAIN_UNITY;
 			ring.last_read = mach_absolute_time();
 			ring.state = RING_UP;
 			if (kernel_thread_start(ring_thread, NULL, &t) == KERN_SUCCESS) {
