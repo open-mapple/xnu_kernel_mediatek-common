@@ -594,10 +594,11 @@ sysctl_mapple_sensors(__unused struct sysctl_oid *oidp, __unused void *arg1, __u
 	static const struct {
 		const char *name;
 		uint8_t type;
-		uint32_t services;      /* MappleSPU's: accel 0, gyro 1, compass 2, prox 3, als 4, orient 5, cma 6, dm 8-10 */
+		uint32_t services;      /* MappleSPU's: accel 0, gyro 1, compass 2, prox 3, als 4, orient 5, cma 6, gesture 7,
+					 * dm 8-10 */
 	} sensors[] = {
-		{ "accel", SH_ACCEL, 0x721 }, { "gyro", SH_GYRO, 0x702 }, { "mag", SH_MAG, 0x104 },
-		{ "light", SH_LIGHT, 0x10 }, { "proximity", SH_PROX, 0x8 }, { "steps", SH_STEP_COUNTER, 0x40 },
+		{ "accel", SH_ACCEL, 0x7a1 }, { "gyro", SH_GYRO, 0x702 }, { "mag", SH_MAG, 0x104 },
+		{ "light", SH_LIGHT, 0x10 }, { "proximity", SH_PROX, 0x88 }, { "steps", SH_STEP_COUNTER, 0x40 },
 	};
 	uint32_t published = mapple_spu_published();
 	uint64_t ns;
