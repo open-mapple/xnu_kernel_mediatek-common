@@ -253,6 +253,7 @@ static const struct {
 	{ 0x1d88, 0x0001, 0x01 },       /* LDO_VCN28_CON0: RG_LDO_VCN28_EN */
 	{ 0x1d8a, 0x0002, 0x01 },       /* LDO_VCN28_OP_EN: HW0_OP_EN */
 	{ 0x1d90, 0x0002, 0x01 },       /* LDO_VCN28_OP_CFG: HW0_OP_CFG */
+	{ 0x07be, 0x0001, 0x00 },       /* DCXO_CW23: XO_BB_LPM_CEL, only to 0 (the modem's clock buffer out of flight mode) */
 };
 
 IOReturn
