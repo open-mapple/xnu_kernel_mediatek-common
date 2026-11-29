@@ -254,6 +254,9 @@ static const struct {
 	{ 0x1d8a, 0x0002, 0x01 },       /* LDO_VCN28_OP_EN: HW0_OP_EN */
 	{ 0x1d90, 0x0002, 0x01 },       /* LDO_VCN28_OP_CFG: HW0_OP_CFG */
 	{ 0x07be, 0x0001, 0x00 },       /* DCXO_CW23: XO_BB_LPM_CEL, only to 0 (the modem's clock buffer out of flight mode) */
+	{ 0x07a2, 0x2000, 0x00 },       /* DCXO_CW11: XO_EXTBUF7_EN_M, only to 0 (Android's 0x8000) */
+	{ 0x1590, 0x000a, 0x05 },       /* BUCK_VMODEM_OP_EN: HW0/HW2 op enable (Android's 0xb) */
+	{ 0x1596, 0x000a, 0x05 },       /* BUCK_VMODEM_OP_CFG: HW0/HW2 to low-power control (Android's 0x10a) */
 };
 
 IOReturn
