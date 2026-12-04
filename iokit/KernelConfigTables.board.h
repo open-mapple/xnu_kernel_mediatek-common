@@ -56,6 +56,11 @@
     "     'IONameMatch'     = 'ti,bq27z561';" \
     "   }," \
     "   {" \
+    "     'IOClass'         = MTKDPMAIF;" \
+    "     'IOProviderClass' = IOPlatformDevice;" \
+    "     'IONameMatch'     = 'mediatek,mt6781-dpmaif';" \
+    "   }," \
+    "   {" \
     "     'IOClass'         = MT6631WLAN;" \
     "     'IOProviderClass' = IOPlatformDevice;" \
     "     'IONameMatch'     = 'mediatek,mt6781-wlan';" \
