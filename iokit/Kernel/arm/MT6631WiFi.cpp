@@ -126,12 +126,23 @@ mt6631_wifi_dma_uncached(void)
 	return gMappleWiFiDMAUncached ? (void *)gMappleWiFiDMAUncached->getVirtualAddress() : NULL;
 }
 
-/* Clean + invalidate a range of the DMA memory (before the device reads it, and before the CPU reads its writes). */
+/*
+ * Clean + invalidate a range of the DMA memory (before the device reads it, and before the CPU reads its writes).
+ * A page at a time: a call of the cache's size or more becomes a set/way flush of this CPU's caches only, which can
+ * leave a dirty cacheable line elsewhere to be written back over a descriptor written through the uncached mapping.
+ */
 extern "C" void
 mt6631_wifi_dma_flush(uint32_t offset, uint32_t len)
 {
-	if (gMappleWiFiDMA != NULL) {
-		gMappleWiFiDMA->performOperation(kIOMemoryIncoherentIOFlush, offset, len);
+	while (gMappleWiFiDMA != NULL && len > 0) {
+		uint32_t n = (uint32_t)(PAGE_SIZE - (offset & PAGE_MASK));
+
+		if (n > len) {
+			n = len;
+		}
+		gMappleWiFiDMA->performOperation(kIOMemoryIncoherentIOFlush, offset, n);
+		offset += n;
+		len -= n;
 	}
 }
 
