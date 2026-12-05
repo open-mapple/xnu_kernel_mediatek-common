@@ -113,6 +113,7 @@ extern "C" void (*mapple_fb_panic_hook)(void);   /* pexpert/arm/pe_serial.c */
 extern "C" void mt6781_cpufreq_ui_activity(void);        /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
 extern "C" void mt6781_cpufreq_gpu_activity(void);       /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
 extern "C" void mapple_ufs_safe_clear(void);                /* bsd/dev/mapple_ufs.c */
+extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 
 #if defined(MT6781)
 #include <IOKit/IOService.h>
@@ -523,6 +524,12 @@ AppleCLCD::start(IOService *provider)
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = mapple_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, MAPPLE_FB_FORMAT_BGRA);
+	{
+		/* a page XNU manages also has a cacheable physmap alias next to the write-combining map */
+		uint64_t end = fPhys + (uint64_t)fRowBytes * fHeight * MAPPLE_FB_LK_BUFFERS;
+		IOLog("FB: LK's buffers %#llx-%#llx, XNU-managed: first page %d, last page %d\n", fPhys, end,
+		    pmap_valid_page((ppnum_t)atop_64(fPhys)), pmap_valid_page((ppnum_t)atop_64(end - 1)));
+	}
 	fPixels = fSurface != NULL ? fSurface->kernelAddress() : 0;
 	fWorkLoop = IOWorkLoop::workLoop();
 	if (fLock == NULL || fClients == NULL || fPixels == 0 || fWorkLoop == NULL) {
