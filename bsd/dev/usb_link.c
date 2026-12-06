@@ -158,6 +158,7 @@ usblink_probe(void)
 #define MUSB_INTRTX     0x02            /* 16, W1C */
 #define MUSB_INTRRX     0x04            /* 16, W1C */
 #define MUSB_INTRUSB    0x0a            /* 8, W1C */
+#define MUSB_FRAME      0x0c            /* 16: number of the last SOF */
 #define MUSB_INDEX      0x0e            /* 8 */
 #define MUSB_TXMAXP     0x10            /* 16, indexed */
 #define MUSB_CSR0       0x12            /* 16, indexed (ep0) */
@@ -231,6 +232,7 @@ static struct {
 	bool        hs;
 	enum { P_LINK, P_STD } persona;
 	bool        std_allowed;        /* boot-arg mp_usblink_std */
+	bool        idle_backoff;       /* boot-arg mp_idle bit 2 */
 	bool        want_std;           /* USBLINK_ATTACH */
 	uint8_t     link_if;            /* the link's interface number: 0 (link), 2 (std) */
 	char        serial[64];         /* std persona serial number (the UDID, from mapple-usbd) */
@@ -1961,10 +1963,26 @@ vl_rx(void)
 static void
 vl_thread(void *arg __unused, wait_result_t wr __unused)
 {
+	uint64_t sof_ms = 0;
+	uint16_t frame = 0;
+	unsigned nap = 1;
+
 	for (;;) {
 		uint8_t usb = rd8(vl.musb, MUSB_INTRUSB);
 		uint16_t tx = rd16(vl.musb, MUSB_INTRTX);
 		uint16_t rx = rd16(vl.musb, MUSB_INTRRX);
+		/*
+		 * VBUS is forced valid, so pulling the cable raises no disconnect: a host is there while its SOFs move the frame
+		 * number. Without them (unplugged, or the host asleep) nothing can be sent, and the thread backs off to 32 ms; a reset
+		 * or resume stays latched in INTRUSB until it looks again.
+		 */
+		uint16_t f = rd16(vl.musb, MUSB_FRAME) & 0x7ff;
+		uint64_t now = vl_now_ms();
+		if (f != frame || (usb & (INTR_RESET | INTR_RESUME))) {
+			frame = f;
+			sof_ms = now;
+		}
+		bool bus_idle = vl.idle_backoff && now - sof_ms > 20;
 		if (usb) {
 			wr8(vl.musb, MUSB_INTRUSB, usb);
 		}
@@ -2010,7 +2028,7 @@ vl_thread(void *arg __unused, wait_result_t wr __unused)
 			wr8(vl.musb, MUSB_INDEX, 1);
 			vl_rx();
 			/* up to 64 packets per wakeup, while the host keeps reading */
-			for (int i = 0; i < 64; i++) {
+			for (int i = 0; i < 64 && !bus_idle; i++) {
 				if (!vl_tx()) {
 					delay(20);
 					if (!vl_tx()) {
@@ -2027,7 +2045,8 @@ vl_thread(void *arg __unused, wait_result_t wr __unused)
 				vf_service_events();
 			}
 		}
-		vl_sleep_ms(1);
+		nap = bus_idle ? MIN(nap * 2, 32) : 1;
+		vl_sleep_ms(nap);
 	}
 }
 
@@ -2042,6 +2061,9 @@ usblink_start(vm_offset_t tphy, vm_offset_t musb)
 	uint32_t std = 1;
 	PE_parse_boot_argn_alias("mp_usblink_std", "vivausbstd", &std, sizeof(std));
 	vl.std_allowed = std != 0;
+	uint32_t idle = 0;
+	PE_parse_boot_argn("mp_idle", &idle, sizeof(idle));
+	vl.idle_backoff = (idle & 4) != 0;
 	strlcpy(vl.serial, "0000000000000000000000000000000000000000", sizeof(vl.serial));
 	printf("LINK: FIFO RAM %u bytes, standard persona %s\n", 4u << (rd8(musb, MUSB_RAMINFO) & 0xf),
 	    vl.std_allowed ? "when mapple-usbd attaches" : "off (mp_usblink_std=0)");
