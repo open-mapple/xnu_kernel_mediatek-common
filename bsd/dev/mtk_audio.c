@@ -1084,6 +1084,8 @@ call_poll(void)
 /* ---- the call's self-test (mp_audio_call bit 2): every change, with what the registers say, no modem speech ---- */
 
 static const uint32_t call_pmic_regs[] = { 0x2414, 0x248e, 0x2408, 0x2416, 0x248a, 0x2296, 0x2388, 0x238a, 0x239a, 0x228e };
+/* settings the first earpiece or mic use writes and the power-downs keep, as Android's do: not compared */
+static const uint32_t call_pmic_kept[] = { 0x0090, 0, 0, 0, 0, 0, 0x0700, 0x0700, 0x0070, 0 };
 static int call_test_failures;
 
 static void
@@ -1166,7 +1168,7 @@ call_test_thread(__unused void *arg, __unused wait_result_t w)
 		ms(500);
 		call_snapshot(after);
 		for (unsigned i = 0; i < sizeof(before) / sizeof(before[0]); i++) {
-			if (before[i] != after[i]) {
+			if ((before[i] ^ after[i]) & ~call_pmic_kept[i]) {
 				call_test_failures++;
 				printf("audio: call test: pmic %#06x was %04x, now %04x\n", call_pmic_regs[i], before[i], after[i]);
 			}
