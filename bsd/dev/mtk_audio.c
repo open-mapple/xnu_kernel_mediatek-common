@@ -24,8 +24,11 @@
  * earpiece route: what the plug-in says plays on the earpiece (MAPPLE_AUDIO_SET_ROUTE) does, at RCV_FIRST, Darwin's
  * volume in the samples; without it, it plays on the speaker.
  *
- * Boot-arg mp_audio_call (default 0): 1 lets mtk_audio_call_start() bring up a call's voice path, the modem's PCM 2
- * through the AFE to the earpiece or the speaker and back from the mic, no CPU in it. Needs mp_audio_steps=0.
+ * Boot-arg mp_audio_call (default 0), bits: 1 lets mtk_audio_call_start() bring up a call's voice path, the modem's
+ * PCM 2 through the AFE to the earpiece or the speaker and back from the mic, no CPU in it; 2 a self-test 90 s after
+ * iOS's audio starts: the path's every change twice, first with PCM 2 itself left off, then on, no modem speech.
+ * Needs mp_audio_steps 4 or 5: this thread owns the hardware, and while a call has it DL1, the mic and the amplifier's
+ * idle switching wait; after the call they come back as they were.
  *
  * Boot-arg mp_vib_steps (default 0): 0 status; 1 one 100 ms buzz at Android's VIBR voltage;
  * 2 /dev/mapple-haptic runs the motor while iOS's haptic waveform is loud enough: at least mp_vib_ms (default 80; at
@@ -58,14 +61,18 @@ extern void mt6781_gpio_pin(uint32_t pin, uint32_t *mode, bool *output, bool *hi
 extern bool mt6781_afe_up(void);
 extern bool mt6781_afe_dl1_start(volatile uint32_t **ring, uint32_t *bytes);
 extern uint32_t mt6781_afe_dl1_position(void);
+extern void mt6781_afe_dl1_stop(void);
 extern bool mt6781_afe_ul_start(volatile uint32_t **ring, uint32_t *bytes);
 extern uint32_t mt6781_afe_ul_position(void);
 extern void mt6781_afe_ul_stop(void);
-extern bool mt6781_afe_call_start(uint32_t rate);
+extern bool mt6781_afe_call_start(uint32_t rate, bool enable);
+extern void mt6781_afe_call_mute(bool mute);
 extern void mt6781_afe_call_stop(void);
 extern void mt6781_afe_down(void);
 bool mtk_audio_call_start(bool speaker, uint32_t rate_hz);
+void mtk_audio_call_mute(bool mute);
 void mtk_audio_call_stop(void);
+uint32_t mtk_audio_call_state(void);
 
 #define PA_PIN          164
 #define PA_BUS          3
@@ -848,6 +855,25 @@ pa_wait(uint32_t n)
 
 /* ---- the steps ---- */
 
+/* The earpiece (the amplifier and the line-out down first) or the line-out at lol_now (the earpiece down first). */
+static bool
+route_set(bool receiver)
+{
+	if (receiver) {
+		if (pa_on) {
+			pa_off();
+		}
+		lineout_down();
+		on_receiver = receiver_up(RCV_FIRST);
+		printf("audio: earpiece: pmic 0x2414 %04x 0x248e %04x 0x2408 %04x 0x2416 %04x (Android: 009b, 0001, xxx9, 0010)\n",
+		    pmic(0x2414), pmic(0x248e), pmic(0x2408), pmic(0x2416));
+		return on_receiver;
+	}
+	receiver_down();
+	on_receiver = false;
+	return lineout_up(lol_now);
+}
+
 /*
  * iOS's earpiece route: speaker and earpiece are exclusive (Android's LOL and RCV muxes), so the amplifier and the
  * line-out go down before the earpiece comes up, and the earpiece before the line-out (the amplifier then follows the
@@ -869,24 +895,12 @@ route_poll(void)
 	if (want == on_receiver || (want && failed_rcv)) {
 		return;
 	}
-	if (want) {
-		if (pa_on) {
-			pa_off();
-		}
-		lineout_down();
-		if (receiver_up(RCV_FIRST)) {
-			on_receiver = true;
-			printf("audio: iOS plays on the earpiece: pmic 0x2414 %04x 0x248e %04x 0x2408 %04x 0x2416 %04x (Android: 009b, "
-			    "0001, xxx9, 0010)\n", pmic(0x2414), pmic(0x248e), pmic(0x2408), pmic(0x2416));
-			return;
-		}
+	if (!route_set(want) && want) {
 		failed_rcv = true;
 		printf("audio: the earpiece did not come up: the speaker for the rest of this boot\n");
+		(void)route_set(false);
 	}
-	receiver_down();
-	on_receiver = false;
-	(void)lineout_up(lol_now);
-	printf("audio: iOS plays on the speaker\n");
+	printf("audio: iOS plays on the %s\n", on_receiver ? "earpiece" : "speaker");
 }
 
 /* mp_audio_rcv: the tone on the earpiece, everything else down, then all down again for the speaker's steps. */
@@ -921,12 +935,288 @@ receiver_test(void)
 	}
 }
 
+/* ---- the call ---- */
+
+#define CALL_ROUTE      3u              /* call_want/call_have: 0 none, then the earpiece or the speaker */
+#define CALL_EARPIECE   1u
+#define CALL_SPEAKER    2u
+#define CALL_16K        4u
+#define CALL_MUTE       8u
+#define CALL_NO_PCM2    16u             /* the self-test's first pass: the routes without PCM 2 itself */
+#define CALL_FAILED     (1u << 31)      /* call_have: this want did not come up; the hardware is iOS's again */
+static uint32_t call_have;
+
+static bool
+call_active(void)
+{
+	uint32_t h = __atomic_load_n(&call_have, __ATOMIC_ACQUIRE);
+
+	return (h & CALL_ROUTE) != 0 && !(h & CALL_FAILED);
+}
+
+/*
+ * What a call wants (mtk_audio_call_*, any thread) and what the audio thread has made of it (call_poll, each round).
+ * A request only ever changes call_want; the thread converges, so a stop before the thread has seen the start, a
+ * second stop, or a route or rate change while up all end where the last request says.
+ */
+static uint32_t call_arg, call_want;
+static bool call_owner;         /* the audio thread runs its iOS loop: it takes requests */
+
+uint32_t
+mtk_audio_call_state(void)
+{
+	return __atomic_load_n(&call_have, __ATOMIC_ACQUIRE);
+}
+
+static bool
+call_post(uint32_t clear, uint32_t set)
+{
+	uint32_t w = __atomic_load_n(&call_want, __ATOMIC_RELAXED);
+
+	if (!(call_arg & 1) || !__atomic_load_n(&call_owner, __ATOMIC_ACQUIRE)) {
+		printf("audio: call request refused (mp_audio_call bit 1 %s, the audio thread's iOS loop %s)\n",
+		    call_arg & 1 ? "set" : "unset", call_owner ? "runs" : "not running: mp_audio_steps 4 or 5");
+		return false;
+	}
+	while (!__atomic_compare_exchange_n(&call_want, &w, (w & ~clear) | set, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+	}
+	return true;
+}
+
+/* The earpiece (speaker false) or the speaker, and the mic, on the modem's speech at 8000 or 16000 Hz. */
+bool
+mtk_audio_call_start(bool speaker, uint32_t rate_hz)
+{
+	if (rate_hz != 8000 && rate_hz != 16000) {
+		return false;
+	}
+	return call_post(CALL_ROUTE | CALL_16K, (speaker ? CALL_SPEAKER : CALL_EARPIECE) | (rate_hz == 16000 ? CALL_16K : 0));
+}
+
+void
+mtk_audio_call_mute(bool mute)
+{
+	(void)call_post(CALL_MUTE, mute ? CALL_MUTE : 0);
+}
+
+void
+mtk_audio_call_stop(void)
+{
+	(void)call_post(CALL_ROUTE, 0);
+}
+
+/* The path down, the mic and the amplifier off; the earpiece or line-out stay for route_poll, DL1 runs again. */
+static void
+call_down(void)
+{
+	mt6781_afe_call_stop();
+	mic_codec_down();
+	if (pa_on) {
+		pa_off();
+	}
+	if (!mt6781_afe_dl1_start(&dl, &dl_bytes)) {
+		printf("audio: call: DL1 did NOT start again\n");
+	}
+	primed = false;
+	__atomic_store_n(&ring_tail, __atomic_load_n(&ring_head, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);   /* what came meanwhile */
+	__atomic_store_n(&call_have, 0, __ATOMIC_RELEASE);
+	printf("audio: call down: DL1 back, the mic and the amplifier to iOS\n");
+}
+
+/* DL1 and the mic stopped, the codec's output switched (the amplifier on for the speaker), the mic, the path. */
+static bool
+call_up(uint32_t want)
+{
+	bool speaker = (want & CALL_ROUTE) == CALL_SPEAKER, ok;
+
+	if (mic_on) {
+		mt6781_afe_ul_stop();
+		mic_codec_down();
+		mic_on = false;
+	}
+	mt6781_afe_dl1_stop();
+	dl = NULL;              /* the amplifier's waits feed nothing */
+	if (pa_on) {
+		pa_off();
+	}
+	ok = (speaker == !on_receiver) || route_set(!speaker);
+	if (ok && speaker) {
+		lol_now = mtk_audio_lol_code(below_base);
+		failed = false;
+		lol_gain(lol_now);
+		speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
+		ok = !failed && pa_start();
+	}
+	ok = ok && mic_codec_up() && mt6781_afe_call_start(want & CALL_16K ? 16000 : 8000, !(want & CALL_NO_PCM2));
+	if (ok) {
+		mt6781_afe_call_mute(want & CALL_MUTE);
+		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
+	}
+	printf("audio: call %s on the %s at %u Hz%s%s\n", ok ? "up" : "NOT up", speaker ? "speaker" : "earpiece",
+	    want & CALL_16K ? 16000 : 8000, want & CALL_MUTE ? ", muted" : "", want & CALL_NO_PCM2 ? ", PCM 2 left off" : "");
+	return ok;
+}
+
+static void
+call_poll(void)
+{
+	uint32_t want = __atomic_load_n(&call_want, __ATOMIC_ACQUIRE), have = call_have;
+
+	if (want == (have & ~CALL_FAILED)) {
+		return;
+	}
+	if (call_active() && (want & ~CALL_MUTE) != (have & ~CALL_MUTE)) {
+		call_down();
+		have = 0;
+	}
+	if ((want & CALL_ROUTE) == 0) {
+		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
+	} else if (call_active()) {
+		mt6781_afe_call_mute(want & CALL_MUTE);
+		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
+		printf("audio: call %s\n", want & CALL_MUTE ? "muted" : "unmuted");
+	} else if (!call_up(want)) {
+		call_down();
+		__atomic_store_n(&call_have, want | CALL_FAILED, __ATOMIC_RELEASE);
+	}
+}
+
+/* ---- the call's self-test (mp_audio_call bit 2): every change, with what the registers say, no modem speech ---- */
+
+static const uint32_t call_pmic_regs[] = { 0x2414, 0x248e, 0x2408, 0x2416, 0x248a, 0x2296, 0x2388, 0x238a, 0x239a, 0x228e };
+static int call_test_failures;
+
+static void
+call_snapshot(uint32_t *v)
+{
+	for (unsigned i = 0; i < sizeof(call_pmic_regs) / sizeof(call_pmic_regs[0]); i++) {
+		v[i] = pmic(call_pmic_regs[i]);
+	}
+}
+
+/* Wait (2 s at most) for the thread to have `want'; the PMIC route registers logged. */
+static bool
+call_settle(const char *what, uint32_t want)
+{
+	uint32_t v[sizeof(call_pmic_regs) / sizeof(call_pmic_regs[0])], have = 0;
+	bool ok = false;
+
+	for (int i = 0; i < 400 && !ok; i++) {
+		ms(5);
+		have = mtk_audio_call_state();
+		ok = have == want;
+	}
+	call_snapshot(v);
+	printf("audio: call test: %s: %s (have %#x want %#x); rcv %04x/%04x dac %04x lo %04x/%04x hp %04x adc %04x/%04x "
+	    "bias %04x ul %04x pa %s\n", what, ok ? "ok" : "FAILED", have, want, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7],
+	    v[8], v[9], pa_on ? "on" : "off");
+	call_test_failures += !ok;
+	return ok;
+}
+
+static void
+call_test_thread(__unused void *arg, __unused wait_result_t w)
+{
+	uint32_t before[sizeof(call_pmic_regs) / sizeof(call_pmic_regs[0])], after[sizeof(before) / sizeof(before[0])];
+
+	while (!__atomic_load_n(&call_owner, __ATOMIC_ACQUIRE)) {
+		ms(100);
+	}
+	ms(90 * 1000);
+	printf("audio: call test: start (no modem speech: silence expected on both outputs)\n");
+	for (uint32_t pass = 0; pass < 2; pass++) {
+		uint32_t no = pass == 0 ? CALL_NO_PCM2 : 0;
+
+		call_snapshot(before);
+		(void)call_post(~0u, no);
+		/* cancel: stopped before the thread has looked, then stopped just after */
+		(void)mtk_audio_call_start(false, 8000);
+		mtk_audio_call_stop();
+		(void)call_settle("cancelled before it started", no);
+		(void)mtk_audio_call_start(false, 8000);
+		ms(1);
+		mtk_audio_call_stop();
+		(void)call_settle("cancelled while starting", no);
+		(void)mtk_audio_call_start(false, 8000);
+		(void)call_settle("earpiece 8 kHz", no | CALL_EARPIECE);
+		ms(2000);
+		mtk_audio_call_mute(true);
+		(void)call_settle("muted", no | CALL_EARPIECE | CALL_MUTE);
+		mtk_audio_call_mute(false);
+		(void)call_settle("unmuted", no | CALL_EARPIECE);
+		(void)mtk_audio_call_start(true, 8000);
+		(void)call_settle("speaker 8 kHz", no | CALL_SPEAKER);
+		ms(2000);
+		(void)mtk_audio_call_start(false, 16000);
+		(void)call_settle("earpiece 16 kHz", no | CALL_EARPIECE | CALL_16K);
+		mtk_audio_call_mute(true);
+		mtk_audio_call_stop();
+		(void)call_settle("released while muted", no | CALL_16K | CALL_MUTE);
+		mtk_audio_call_stop();
+		(void)call_settle("released again", no | CALL_16K | CALL_MUTE);
+		for (int i = 0; i < 3; i++) {
+			mtk_audio_call_mute(false);
+			(void)mtk_audio_call_start(i & 1, 16000);
+			(void)call_settle("up again", no | (i & 1 ? CALL_SPEAKER : CALL_EARPIECE) | CALL_16K);
+			mtk_audio_call_stop();
+			(void)call_settle("down again", no | CALL_16K);
+		}
+		(void)call_post(~0u, 0);
+		(void)call_settle("idle", 0);
+		ms(500);
+		call_snapshot(after);
+		for (unsigned i = 0; i < sizeof(before) / sizeof(before[0]); i++) {
+			if (before[i] != after[i]) {
+				call_test_failures++;
+				printf("audio: call test: pmic %#06x was %04x, now %04x\n", call_pmic_regs[i], before[i], after[i]);
+			}
+		}
+		printf("audio: call test: pass %u (PCM 2 %s) done\n", pass + 1, no ? "left off" : "on");
+	}
+	printf("audio: call test: %s, %d failures; iOS's sound, mic and amplifier are back\n",
+	    call_test_failures ? "FAILED" : "ok", call_test_failures);
+	thread_terminate(current_thread());
+}
+
+/* iOS's loop, one round: a call first; while one has the hardware, nothing of iOS's runs. */
+static void
+ios_round(void)
+{
+	static uint64_t retry;
+	static unsigned pa_failures;
+	uint64_t second;
+
+	call_poll();
+	if (call_active()) {
+		return;
+	}
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	route_poll();
+	feed(false);
+	if (!pa_on && last_sound != 0 && mach_absolute_time() - last_sound < second && mach_absolute_time() >= retry &&
+	    pa_failures < 3 && !on_receiver) {
+		speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
+		if (pa_start()) {
+			printf("audio: playing\n");
+		} else if (++pa_failures < 3) {
+			retry = mach_absolute_time() + 10 * second;
+		} else {
+			printf("audio: amplifier: three failed starts: the speaker stays off\n");
+		}
+	} else if (pa_on && mach_absolute_time() - last_sound > 3 * second) {
+		pa_off();
+		report("3 s of silence, the amplifier off");
+	}
+	if (steps == 5) {
+		mic_poll();
+	}
+}
+
 static void
 audio_thread(__unused void *arg, __unused wait_result_t w)
 {
 	bool afe = false, codec = false, lineout = false, dl1 = false;
-	uint64_t second, end, retry = 0;
-	unsigned pa_failures = 0;
+	uint64_t second, end;
 
 	status();
 	if (steps < 1) {
@@ -959,26 +1249,9 @@ audio_thread(__unused void *arg, __unused wait_result_t w)
 		}
 		/* iOS: for good. The amplifier on with the first sound, off after 3 s without. */
 		mapple_audio_set_sink("the speaker", sink);
+		__atomic_store_n(&call_owner, true, __ATOMIC_RELEASE);
 		for (;;) {
-			route_poll();
-			feed(false);
-			if (!pa_on && last_sound != 0 && mach_absolute_time() - last_sound < second && mach_absolute_time() >= retry &&
-			    pa_failures < 3 && !on_receiver) {
-				speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
-				if (pa_start()) {
-					printf("audio: playing\n");
-				} else if (++pa_failures < 3) {
-					retry = mach_absolute_time() + 10 * second;
-				} else {
-					printf("audio: amplifier: three failed starts: the speaker stays off\n");
-				}
-			} else if (pa_on && mach_absolute_time() - last_sound > 3 * second) {
-				pa_off();
-				report("3 s of silence, the amplifier off");
-			}
-			if (steps == 5) {
-				mic_poll();
-			}
+			ios_round();
 			ms(5);
 		}
 	}
@@ -1014,75 +1287,6 @@ audio_thread(__unused void *arg, __unused wait_result_t w)
 out:
 	printf("audio: mp_audio_steps=%u done\n", steps);
 	thread_terminate(current_thread());
-}
-
-/* ---- the call ---- */
-
-static uint32_t call_arg;
-static struct {
-	bool afe, codec, rcv, lineout, mic, path;
-} voice;
-
-void
-mtk_audio_call_stop(void)
-{
-	if (voice.path) {
-		mt6781_afe_call_stop();
-	}
-	if (voice.mic) {
-		mic_codec_down();
-	}
-	if (pa_on) {
-		pa_off();
-	}
-	if (voice.lineout) {
-		lineout_down();
-	}
-	if (voice.rcv) {
-		receiver_down();
-	}
-	if (voice.codec) {
-		codec_down();
-	}
-	if (voice.afe) {
-		mt6781_afe_down();
-	}
-	voice.afe = voice.codec = voice.rcv = voice.lineout = voice.mic = voice.path = false;
-}
-
-/* The earpiece (speaker false) or the speaker, and the mic, on the modem's speech at 8000 or 16000 Hz. */
-bool
-mtk_audio_call_start(bool speaker, uint32_t rate_hz)
-{
-	bool out = false;
-
-	if (call_arg == 0 || steps != 0 || voice.afe) {
-		return false;
-	}
-	voice.afe = mt6781_afe_up();
-	voice.codec = voice.afe && codec_up();
-	if (voice.codec && speaker) {
-		if (pa_detect()) {
-			voice.lineout = true;
-			out = lineout_up(mtk_audio_lol_code(below_base));
-		}
-		if (out) {
-			lol_now = mtk_audio_lol_code(below_base);
-			speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
-			out = pa_start();
-		}
-	} else if (voice.codec) {
-		lineout_down();
-		voice.rcv = true;
-		out = receiver_up(RCV_FIRST);
-	}
-	voice.mic = out;
-	voice.path = out && mic_codec_up() && mt6781_afe_call_start(rate_hz);
-	if (!voice.path) {
-		mtk_audio_call_stop();
-	}
-	printf("audio: call %s on the %s at %u Hz\n", voice.path ? "up" : "NOT up", speaker ? "speaker" : "earpiece", rate_hz);
-	return voice.path;
 }
 
 /* ---- the motor ---- */
@@ -1194,6 +1398,9 @@ mtk_audio_start(void)
 	printf("audio: mp_audio_steps=%u (below %u.%u dB, gain %u.%u dB, %u s), mp_vib_steps=%u\n", steps, below_base / 8,
 	    below_base % 8 * 10 / 8, gain / 8, gain % 8 * 10 / 8, secs, vib_steps);
 	if (kernel_thread_start(audio_thread, NULL, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+	}
+	if ((call_arg & 2) && kernel_thread_start(call_test_thread, NULL, &t) == KERN_SUCCESS) {
 		thread_deallocate(t);
 	}
 	if (vib_steps >= 1 && kernel_thread_start(vib_thread, NULL, &t) == KERN_SUCCESS) {
