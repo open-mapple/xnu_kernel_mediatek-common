@@ -148,6 +148,8 @@ enum {
 #define MAPPLE_FB_LAYERS                 4
 #define MAPPLE_FB_QUEUE                  4       /* swaps waiting for the GPU (K0c) */
 #define MAPPLE_FB_LK_BUFFERS             3       /* panel buffers LK reserves (K0d uses one besides its own) */
+#define MAPPLE_FB_DMG_SURFACES           8       /* mp_idle_damage: surfaces with rows reported since their swap */
+#define MAPPLE_FB_DMG_HIST               16      /* mp_idle_damage: rows of the last swaps, by swap number */
 #define MAPPLE_FB_NOTIFY_TYPES           8
 #define MAPPLE_FB_NOTIFY_VSYNC           5
 #define MAPPLE_FB_VSYNC_US               16667
@@ -255,6 +257,42 @@ public:
 	}
 	uint32_t      fQueueCount;
 	uint64_t      fSeq;
+	/*
+	 * mp_idle_damage: the rows each frame changed, so a copy covers only the rows that differ from what its panel
+	 * buffer holds. y1 = 0: none; y0 = 0, y1 = ~0u: unknown (all). Rows are the surface's.
+	 */
+	struct Rows { uint32_t y0, y1; };
+	struct DmgHist { uint64_t seq[MAPPLE_FB_DMG_HIST]; Rows rows[MAPPLE_FB_DMG_HIST]; };
+	bool          fDmgOn;
+	struct { uint32_t id; Rows rows; } fDmgSurf[MAPPLE_FB_DMG_SURFACES];     /* fLock */
+	uint32_t      fDmgEvict;
+	uint32_t      fDmgShown[MAPPLE_FB_DMG_SURFACES], fDmgShownNext;   /* fLock: surfaces swapped lately */
+	DmgHist       fDmgHist;                       /* fLock: written at SwapEnd */
+	uint64_t      fBufSeq[2];                     /* fScanLock: swap whose frame a panel buffer holds, 0 = unknown */
+	int32_t       fBufGeo[2][6];                  /* and that copy's sx, sy, dx, dy, w, h */
+	uint64_t      fDmgCopies, fDmgRows, fDmgFull;
+	static void rowsAdd(Rows *r, uint32_t y0, uint32_t y1)
+	{
+		if (y1 <= y0) {
+			return;
+		}
+		if (r->y1 <= r->y0) {
+			*r = { y0, y1 };
+		} else {
+			r->y0 = MIN(r->y0, y0);
+			r->y1 = MAX(r->y1, y1);
+		}
+	}
+	void          dmgForget(void) { fBufSeq[0] = fBufSeq[1] = 0; }
+	void          dmgCopied(int buf, uint64_t seq, const int32_t *geo)
+	{
+		for (int b = 0; b < 2; b++) {
+			if (b == buf || fBufPA[b] == fBufPA[buf]) {
+				fBufSeq[b] = seq;
+				memcpy(fBufGeo[b], geo, sizeof(fBufGeo[b]));
+			}
+		}
+	}
 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies (mp_fb_hz) */
 	uint32_t      fDuty;          /* no mp_fb_hz: copies take at most this % of one CPU (mp_fb_duty) */
 	uint64_t      fNextCopy;      /* absolute time the next copy may start (fDuty) */
@@ -403,8 +441,8 @@ public:
 	void addClient(IOMobileFramebufferUserClient *client);
 	void removeClient(IOMobileFramebufferUserClient *client);
 	void swap(const uint8_t *rec);
-	bool present(const uint8_t *rec, bool force, uint64_t jobs);
-	int presentQueued(const uint8_t *recs, uint32_t n, bool early);
+	bool present(const uint8_t *rec, bool force, uint64_t jobs, uint64_t seq, const DmgHist *hist);
+	int presentQueued(const uint8_t *recs, uint32_t n, bool early, const uint64_t *seqs, const DmgHist *hist);
 };
 
 OSDefineMetaClassAndStructors(AppleCLCD, IOMobileFramebuffer);
@@ -563,6 +601,9 @@ AppleCLCD::start(IOService *provider)
 	fDuty = MIN(MAX(fDuty, 1u), 100u);
 	fGpuWaitMax = 12;
 	PE_parse_boot_argn_alias("mp_fb_gpuwait", "sweetfb_gpuwait", &fGpuWaitMax, sizeof(fGpuWaitMax));
+	int dmg = 0;
+	PE_parse_boot_argn("mp_idle_damage", &dmg, sizeof(dmg));
+	fDmgOn = dmg != 0;
 	fScanOvl = -1;
 	fScanLock = IOLockAlloc();
 	if (fScanLock == NULL) {
@@ -704,6 +745,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
 				fb->layerApply(fb->bufTarget(0));
 			}
 			uintptr_t px = fb->fBufKVA[fb->fShown.buf];
+			fb->dmgForget();
 			IOLockUnlock(fb->fScanLock);
 			for (uint32_t y = 0; y < fb->fHeight; y++) {
 				volatile uint32_t *row = (volatile uint32_t *)(px + (uint64_t)y * fb->fRowBytes);
@@ -764,9 +806,11 @@ AppleCLCD::flushFrames(bool early, uint64_t count)
 	uint8_t *recs = NULL;
 	uint64_t seqs[MAPPLE_FB_QUEUE], ats[MAPPLE_FB_QUEUE];
 	uint32_t n = 0;
+	DmgHist hist;
 	if (flush) {
 		recs = (uint8_t *)IOMallocData(MAPPLE_FB_QUEUE * MAPPLE_FB_SWAP_REC_SIZE);
 		if (recs != NULL) {
+			hist = fDmgHist;
 			if (fQueueCount != 0) {
 				n = fQueueCount;
 				memcpy(recs, fQueue, n * MAPPLE_FB_SWAP_REC_SIZE);
@@ -783,7 +827,7 @@ AppleCLCD::flushFrames(bool early, uint64_t count)
 	}
 	IOLockUnlock(fLock);
 	if (n != 0) {
-		int shown = presentQueued(recs, n, early);
+		int shown = presentQueued(recs, n, early, seqs, &hist);
 		IOLockLock(fLock);
 		if (shown >= 0 && seqs[shown] != 0) {
 			uint64_t t = mach_absolute_time(), period = periodOr60();
@@ -827,6 +871,57 @@ mapple_fb_gpu_done(void)
 	if (gMappleFB != NULL) {
 		gMappleFB->earlyKick();
 	}
+}
+
+/*
+ * mp_idle_damage (MappleGPUUserClient, SURFACE_DAMAGE): rows of surface `id` the GPU writes for its next swap, added to
+ * what was reported since its last one. Reported before CoreAnimation's SwapEnd; a swap without a report copies all.
+ * false: not on.
+ */
+extern "C" bool
+mapple_fb_surface_damage(uint32_t id, uint32_t y0, uint32_t y1)
+{
+	AppleCLCD *fb = gMappleFB;
+	if (fb == NULL || !fb->fDmgOn) {
+		return false;
+	}
+	if (id == 0) {
+		return true;
+	}
+	IOLockLock(fb->fLock);
+	bool shown = false;
+	for (int i = 0; i < MAPPLE_FB_DMG_SURFACES; i++) {
+		shown |= fb->fDmgShown[i] == id;
+	}
+	if (!shown) {
+		IOLockUnlock(fb->fLock);
+		return true;            /* not a display page (yet): its first swap copies all anyway */
+	}
+	int slot = -1;
+	for (int i = 0; i < MAPPLE_FB_DMG_SURFACES; i++) {
+		if (fb->fDmgSurf[i].id == id) {
+			slot = i;
+			break;
+		}
+		if (slot < 0 && fb->fDmgSurf[i].id == 0) {
+			slot = i;
+		}
+	}
+	if (slot < 0) {
+		/* a surface dropped here only loses its report: its swap copies all */
+		slot = (int)(fb->fDmgEvict++ % MAPPLE_FB_DMG_SURFACES);
+	}
+	if (fb->fDmgSurf[slot].id != id) {
+		fb->fDmgSurf[slot].id = id;
+		fb->fDmgSurf[slot].rows = { 0, 0 };
+	}
+	if (fb->fDmgSurf[slot].rows.y1 == ~0u || y1 == ~0u) {
+		fb->fDmgSurf[slot].rows = { 0, ~0u };
+	} else {
+		AppleCLCD::rowsAdd(&fb->fDmgSurf[slot].rows, y0, y1);
+	}
+	IOLockUnlock(fb->fLock);
+	return true;
 }
 
 /* Next vsync tick: fLead before a predicted frame end, about 60 Hz (without frame ends: every 16.7 ms). */
@@ -953,6 +1048,37 @@ AppleCLCD::swap(const uint8_t *rec)
 	uint64_t now = mach_absolute_time();
 	fQueueAt[fQueueCount] = now;
 	fQueueSeq[fQueueCount++] = ++fSeq;
+	if (fDmgOn) {
+		/* one layer whose surface had rows reported since its last swap: those rows; anything else: all */
+		Rows rows = { 0, ~0u }, got = { 0, 0 };
+		uint32_t layers = 0, found = 0, mask = get32(rec, 0x104);
+		for (uint32_t layer = 0; layer < MAPPLE_FB_LAYERS; layer++) {
+			uint32_t id = get32(rec, 0x54 + 4 * layer);
+			if (!(mask & (1u << layer)) || id == 0) {
+				continue;
+			}
+			layers++;
+			bool known = false;
+			for (uint32_t i = 0; i < MAPPLE_FB_DMG_SURFACES; i++) {
+				known |= fDmgShown[i] == id;
+			}
+			if (!known) {
+				fDmgShown[fDmgShownNext++ % MAPPLE_FB_DMG_SURFACES] = id;
+			}
+			for (uint32_t i = 0; i < MAPPLE_FB_DMG_SURFACES; i++) {
+				if (fDmgSurf[i].id == id) {
+					got = fDmgSurf[i].rows;
+					fDmgSurf[i].id = 0;
+					found++;
+				}
+			}
+		}
+		if (layers == 1 && found == 1) {
+			rows = got;
+		}
+		fDmgHist.seq[fSeq % MAPPLE_FB_DMG_HIST] = fSeq;
+		fDmgHist.rows[fSeq % MAPPLE_FB_DMG_HIST] = rows;
+	}
 	if (fLastSwapAt != 0 && now - fLastSwapAt < 8 * periodOr60()) {
 		latAdd(&fLatSwap, now - fLastSwapAt);
 	}
@@ -1034,7 +1160,7 @@ AppleCLCD::layersIdle(const uint8_t *rec, uint64_t *jobs)
  * or -1 when none is ready yet (or its copy has to be redone): nothing shown, retry at the next tick.
  */
 int
-AppleCLCD::presentQueued(const uint8_t *recs, uint32_t n, bool early)
+AppleCLCD::presentQueued(const uint8_t *recs, uint32_t n, bool early, const uint64_t *seqs, const DmgHist *hist)
 {
 	uint64_t jobs = 0;
 	int pick = -1;
@@ -1062,7 +1188,7 @@ AppleCLCD::presentQueued(const uint8_t *recs, uint32_t n, bool early)
 			IOLog("FB: frame shown after waiting %u vsyncs for the GPU\n", fGpuTicks);
 		}
 	}
-	return present(recs + (size_t)pick * MAPPLE_FB_SWAP_REC_SIZE, force, jobs) ? pick : -1;
+	return present(recs + (size_t)pick * MAPPLE_FB_SWAP_REC_SIZE, force, jobs, seqs[pick], hist) ? pick : -1;
 }
 
 /* The letterbox's strip and side bars, opaque black: LK's layer blends by per-pixel alpha. */
@@ -1154,7 +1280,7 @@ AppleCLCD::lbBlit(uintptr_t dst, MappleSurface *s, uintptr_t src, int32_t sx, in
  * a new GPU job used a surface during the copy, which may be mixed: redo it at the next tick.
  */
 bool
-AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
+AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs, uint64_t seq, const DmgHist *hist)
 {
 	uint32_t mask = get32(rec, 0x104);
 	uint64_t jobsAfter = 0;
@@ -1325,6 +1451,41 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
 	if (fLb.w != 0 && nblit != 0) {
 		lbBars(dst);
 	}
+	/*
+	 * mp_idle_damage: a buffer holding an earlier frame of the same layer needs only the rows changed since, the
+	 * union of the frames' rows in between (CoreAnimation redraws into a page everything changed since that page was
+	 * last drawn, so outside the union the frames are the same).
+	 */
+	int32_t geo[6] = { 0 }, r0 = 0, r1 = INT32_MAX;
+	bool track = fDmgOn && seq != 0 && nblit == 1 && blit[0].src != 0 && fLb.w == 0 && mapple_console_muted &&
+	    !usesDefault;
+	if (track) {
+		Blit *bl = &blit[0];
+		int32_t g[6] = { bl->sx, bl->sy, bl->dx, bl->dy, bl->w, bl->h };
+		memcpy(geo, g, sizeof(geo));
+		uint64_t from = fBufSeq[buf];
+		Rows rows = { 0, 0 };
+		bool known = from != 0 && from < seq && seq - from <= MAPPLE_FB_DMG_HIST &&
+		    memcmp(fBufGeo[buf], geo, sizeof(geo)) == 0;
+		for (uint64_t k = from + 1; known && k <= seq; k++) {
+			const Rows *r = &hist->rows[k % MAPPLE_FB_DMG_HIST];
+			if (hist->seq[k % MAPPLE_FB_DMG_HIST] != k || r->y1 == ~0u) {
+				known = false;
+			} else {
+				rowsAdd(&rows, r->y0, r->y1);
+			}
+		}
+		if (known) {
+			int64_t a = rows.y1 <= rows.y0 ? 0 : (int64_t)rows.y0 - bl->sy;
+			int64_t b = rows.y1 <= rows.y0 ? 0 : (int64_t)rows.y1 - bl->sy;
+			r0 = (int32_t)MAX(a, 0);
+			r1 = (int32_t)MIN(b, (int64_t)bl->h);
+			fDmgCopies++;
+			fDmgRows += r1 > r0 ? r1 - r0 : 0;
+		} else {
+			fDmgFull++;
+		}
+	}
 	for (uint32_t i = 0; i < nblit; i++) {
 		Blit *bl = &blit[i];
 		MappleSurface *s = bl->s;
@@ -1337,7 +1498,7 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
 				lbBlit(dst, s, bl->src, bl->sx, bl->sy, bl->dx, bl->dy, bl->w, bl->h, bl->bpe, fmt,
 				    convert);
 			} else {
-				for (int32_t y = 0; y < bl->h; y++) {
+				for (int32_t y = r0; y < MIN(r1, bl->h); y++) {
 					uint32_t *to = (uint32_t *)(dst + (uint64_t)(bl->dy + y) * fRowBytes +
 					    (uint64_t)bl->dx * 4);
 					const uint8_t *from = (const uint8_t *)(bl->src + s->offset +
@@ -1361,10 +1522,16 @@ AppleCLCD::present(const uint8_t *rec, bool force, uint64_t jobs)
 	fCopyNs += ns;
 	/* a GPU job used a surface while it was copied (CoreAnimation reuses it): the copy may be mixed, redo it */
 	if (!force && (!layersIdle(rec, &jobsAfter) || jobsAfter != jobs)) {
+		if (fDmgOn) {
+			dmgCopied(buf, 0, geo);
+		}
 		IOLockUnlock(fScanLock);
 		fGpuTicks++;
 		fGpuRecopies++;
 		return false;
+	}
+	if (fDmgOn) {
+		dmgCopied(buf, track && !force ? seq : 0, geo);   /* shown anyway: the frame may be half drawn */
 	}
 	if (buf == shownBuf) {
 		dropNext();                     /* drawn in place: an older pending switch would go back in time */
@@ -2703,6 +2870,7 @@ AppleCLCD::flipSetup(char **out, char *end)
 		} else {
 			fBufKVA[1] = (uintptr_t)fBuf1Map->getVirtualAddress();
 			fBufPA[1] = pa1;
+			dmgForget();
 			if (!vblankCalibrate(out, end)) {
 				why = "no frame-end status from the OVL";
 			}
@@ -3196,6 +3364,10 @@ AppleCLCD::dispCommand(const char *args, char *out, size_t len)
 		    fFlushTicks ? "every N vsyncs, N = " : "adaptive, CPU duty % = ", fFlushTicks ? fFlushTicks : fDuty);
 		disp_say(&p, end, "GPU sync (K0c): %llu vsyncs waited for the GPU, %llu copies redone, %llu frames shown anyway "
 		    "(mp_fb_gpuwait=%u)\n", fGpuWaits, fGpuRecopies, fGpuForced, fGpuWaitMax);
+		if (fDmgOn) {
+			disp_say(&p, end, "damage (mp_idle_damage): %llu copies of the changed rows only, avg %llu rows; %llu full\n",
+			    fDmgCopies, fDmgCopies ? fDmgRows / fDmgCopies : 0, fDmgFull);
+		}
 		{
 			uint64_t r = absUsFB(fLatReady.n ? fLatReady.sum / fLatReady.n : 0), rm = absUsFB(fLatReady.max);
 			uint64_t f = absUsFB(fLatFlip.n ? fLatFlip.sum / fLatFlip.n : 0), fm = absUsFB(fLatFlip.max);

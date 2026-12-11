@@ -608,6 +608,7 @@ private:
 	IOReturn submit(struct vgpu_submit *a);
 	IOReturn submitBatch(struct vgpu_submit_batch *a);
 	IOReturn surfacePromise(struct vgpu_surface_promise *a);
+	IOReturn surfaceDamage(struct vgpu_surface_damage *a);
 	/* gated part of a SUBMIT (syncs/handles already copied in) */
 	IOReturn submitGated(struct vgpu_submit *a, const uint32_t *syncs, const uint32_t *handles);
 	/* gated: the syncobj's fence becomes `f` (reference taken over): old waiters woken, a pending promise resolved */

@@ -3562,6 +3562,7 @@ MappleGPUAccelerator::callStats(char **out, char *end)
 		"version", "param", "create_bo", "mmap_bo", "bo_offset", "gem_close", "submit", "wait_bo", "madvise",
 		"sync_create", "sync_destroy", "sync_wait", "sync_reset", "sync_signal", "import_surf", "sync_bo",
 		"bo_info", "ctx_create", "ctx_destroy", "sync_xfer", "import_user", "submit_batch", "surf_promise",
+		"surf_damage",
 	};
 	CallStat c[VGPU_SEL_COUNT];
 	IOInterruptState is = IOSimpleLockLockDisableInterrupt(fCallLock);

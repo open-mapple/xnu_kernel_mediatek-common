@@ -321,6 +321,8 @@ MappleGPUUserClient::dispatch(uint32_t selector, void *arg)
 		return submitBatch((struct vgpu_submit_batch *)arg);
 	case VGPU_SEL_SURFACE_PROMISE:
 		return surfacePromise((struct vgpu_surface_promise *)arg);
+	case VGPU_SEL_SURFACE_DAMAGE:
+		return surfaceDamage((struct vgpu_surface_damage *)arg);
 	case VGPU_SEL_SYNCOBJ_WAIT:
 		return syncobjWait((struct vgpu_syncobj_wait *)arg);
 	case VGPU_SEL_IMPORT_IOSURFACE:
@@ -809,6 +811,29 @@ MappleGPUUserClient::surfacePromise(struct vgpu_surface_promise *a)
 		OSSafeReleaseNULL(surfaces[i]);
 	}
 	IOFreeData(ids, isize);
+	return ret;
+}
+
+extern "C" bool mapple_fb_surface_damage(uint32_t id, uint32_t y0, uint32_t y1);     /* MappleFramebuffer.cpp */
+
+IOReturn
+MappleGPUUserClient::surfaceDamage(struct vgpu_surface_damage *a)
+{
+	struct vgpu_damage_rect *rects = NULL;
+	size_t rsize = 0;
+	if (a->count == 0) {
+		return kIOReturnBadArgument;
+	}
+	IOReturn ret = copyinArray(a->rects, a->count, MAX_PROMISE_SURFACES, sizeof(*rects), (void **)&rects, &rsize);
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	for (uint32_t i = 0; ret == kIOReturnSuccess && i < a->count; i++) {
+		if (!mapple_fb_surface_damage(rects[i].surface_id, rects[i].y0, rects[i].y1)) {
+			ret = kIOReturnUnsupported;
+		}
+	}
+	IOFreeData(rects, rsize);
 	return ret;
 }
 
