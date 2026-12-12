@@ -10,6 +10,7 @@
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <libkern/c++/OSCollectionIterator.h>
 #include <pexpert/pexpert.h>
+#include "MTKCpufreq.h"
 /* iokit/Kernel/arm/BQ27Z561Battery.cpp: viva's real battery driver will run */
 extern "C" bool bq27z561_present(void);
 /* bsd/dev/mt6358_gauge.c: the MT6358 fuel gauge (mp_gauge=) */
@@ -172,6 +173,7 @@ MapplePowerSource::poll(void)
 		 */
 		publish((unsigned)(hundredths + 50) / 100, (unsigned)gmv, gma, gexternal, gexternal, gexternal, status == 4,
 		    true, gcurrent, decic * 10, gtemp);
+		mt6781_cpufreq_external(gexternal);
 		return;
 	}
 	publish(100, 4200, 0, true, true, false, true, false, false, 2500, false);
