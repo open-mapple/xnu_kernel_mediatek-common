@@ -32,7 +32,7 @@
 #include "MappleHIDTouch.h"
 #include "../MTKIO.h"
 
-extern "C" void mt6781_cpufreq_ui_activity(void);        /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
+extern "C" void mt6781_cpufreq_touch(unsigned held, unsigned contacts);    /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
 
 #define GT_REG_TEST             0x4100
 #define GT_EVENT_TOUCH          0x80
@@ -302,7 +302,7 @@ GT9896::handleEvent(void)
 	}
 
 	fEvents++;
-	mt6781_cpufreq_ui_activity();     /* 0183: the CPU clusters ramp while a finger is down */
+	mt6781_cpufreq_touch(fPrevMap != 0, n);   /* 0183: the CPU clusters ramp while a finger is down */
 	uint32_t map = 0;
 	const uint8_t *c = buf + GT_HEAD_LEN;
 	for (uint32_t i = 0; i < n; i++, c += GT_BYTES_PER_COORD) {

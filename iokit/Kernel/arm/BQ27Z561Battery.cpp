@@ -182,6 +182,7 @@ static uint32_t gMappleLPMGpuMHz = 550, gMappleLPMDuty = 10;
 extern "C" int usblink_host_configured(void);           /* bsd/dev/usb_link.c */
 extern "C" void mapple_gpu_set_dvfs_cap(uint32_t mhz);      /* MappleGPU.cpp: 0 = no cap */
 extern "C" void mt6781_cpufreq_set_lowpower(int on);        /* osfmk/arm64/mt6781_cpufreq.c: CPU ceilings */
+extern "C" void mt6781_cpufreq_external(int on);            /* osfmk/arm64/mt6781_cpufreq.c: on-battery records */
 extern "C" void mapple_fb_set_duty_cap(uint32_t pct);      /* MappleFramebuffer.cpp: 0 = no cap */
 
 static uint32_t
@@ -499,6 +500,7 @@ BQ27Z561Battery::publish(const BQ27Z561BatterySample *s)
 	setCurrentCapacity(soc);
 	setMaxCapacity(100);
 	setExternalConnected(external);
+	mt6781_cpufreq_external(external);
 	setExternalChargeCapable(external);
 	setIsCharging(charging);
 	setAtWarnLevel(!external && soc <= 10);

@@ -26,6 +26,12 @@ void mt6631_wifi_reserve(void);
 void mt6781_cpufreq_start(void);
 void mt6781_cpufreq_ui_activity(void);
 void mt6781_cpufreq_gpu_activity(void);
+void mt6781_cpufreq_swap(void);
+void mt6781_cpufreq_touch(unsigned, unsigned);
+void mt6781_cpufreq_gpu_signal(unsigned);
+void mt6781_cpufreq_vsync_wait(void);
+void mt6781_cpufreq_display(int);
+void mt6781_cpufreq_external(int);
 unsigned mt6781_fmeter_mhz(int, unsigned);
 void mapple_gpu_set_thermal_cap(uint32_t);
 void mapple_gpu_load(uint32_t *, uint32_t *);
@@ -108,6 +114,30 @@ mt6781_cpufreq_ui_activity(void)
 }
 WEAK void
 mt6781_cpufreq_gpu_activity(void)
+{
+}
+WEAK void
+mt6781_cpufreq_swap(void)
+{
+}
+WEAK void
+mt6781_cpufreq_touch(unsigned, unsigned)
+{
+}
+WEAK void
+mt6781_cpufreq_gpu_signal(unsigned)
+{
+}
+WEAK void
+mt6781_cpufreq_vsync_wait(void)
+{
+}
+WEAK void
+mt6781_cpufreq_display(int)
+{
+}
+WEAK void
+mt6781_cpufreq_external(int)
 {
 }
 WEAK unsigned

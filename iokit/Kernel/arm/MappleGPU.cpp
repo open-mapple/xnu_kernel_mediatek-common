@@ -51,7 +51,7 @@
 #include "MappleSurface.h"
 
 extern "C" void mt6781_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals);  /* 0183 */
-extern "C" void mt6781_cpufreq_gpu_activity(void);    /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
+extern "C" void mt6781_cpufreq_gpu_signal(unsigned src);  /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
 extern "C" unsigned mt6781_fmeter_mhz(int ckgen, unsigned id);   /* osfmk/arm64/mt6781_cpufreq.c: the frequency meter */
 #define FMETER_CKGEN_MFG        3       /* hf_fmfg_ck, the mfg_sel output (Linux clkdbg-mt6781) */
 #define FMETER_ABIST_MFGPLL     26      /* AD_MFGPLL_CK, after its post divider */
@@ -2537,7 +2537,7 @@ MappleGPUAccelerator::submit(MappleGPUVM *vm, uint64_t jc, uint32_t requirements
 	}
 	fQueueTail[slot] = job;
 	stateUpdate(job->submitAt);
-	kick();
+	kick(KICK_SUBMIT);
 	uint64_t ns;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	fSubmits++;
@@ -2650,7 +2650,7 @@ MappleGPUAccelerator::cacheStats(char **out, char *end)
 }
 
 void
-MappleGPUAccelerator::kick(void)
+MappleGPUAccelerator::kick(uint32_t src)
 {
 	if (!fPowered) {
 		return;
@@ -2666,7 +2666,7 @@ MappleGPUAccelerator::kick(void)
 		}
 	}
 	if (fQueue[0] != NULL || fQueue[1] != NULL || fRunning[0] != NULL || fRunning[1] != NULL) {
-		mt6781_cpufreq_gpu_activity();
+		mt6781_cpufreq_gpu_signal(src);
 	}
 	fastArm();
 }
@@ -3228,7 +3228,7 @@ MappleGPUAccelerator::jobInterrupt(OSObject *owner, IOInterruptEventSource *src 
 		}
 		self->wr(JOB_INT_CLEAR, stat & (done | fail));
 	}
-	self->kick();
+	self->kick(KICK_IRQ);
 }
 
 /*
@@ -4050,7 +4050,7 @@ MappleGPUAccelerator::resolvePromise(MappleGPUFence *p, MappleGPUFence *to)
 	}
 	if (to == NULL || to->signalled) {
 		signalFence(p, to != NULL ? to->error : kIOReturnSuccess, mach_absolute_time());
-		kick();                 /* K0j: jobs waiting for it can start now, not at the next submit */
+		kick(KICK_PROMISE);     /* K0j: jobs waiting for it can start now, not at the next submit */
 		return;
 	}
 	if (to->followers == NULL) {
@@ -4058,7 +4058,7 @@ MappleGPUAccelerator::resolvePromise(MappleGPUFence *p, MappleGPUFence *to)
 	}
 	if (to->followers == NULL || !to->followers->setObject(p)) {
 		signalFence(p, kIOReturnSuccess, mach_absolute_time());    /* no memory: never leave readers waiting */
-		kick();
+		kick(KICK_PROMISE);
 		return;
 	}
 	OSSafeReleaseNULL(p->deps);
@@ -4130,7 +4130,7 @@ MappleGPUAccelerator::promiseTimeouts(void)
 		i++;
 	}
 	if (kicked) {
-		kick();                 /* K0j: the jobs that waited for them start now (they used to stay queued) */
+		kick(KICK_TIMEOUT);     /* K0j: the jobs that waited for them start now (they used to stay queued) */
 	}
 }
 

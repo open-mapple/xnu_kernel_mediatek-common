@@ -351,7 +351,8 @@ private:
 	MappleGPUJob *nextStartableSched(uint32_t slot, bool forArm);                 /* mp_gpu_sched */
 	bool startable(MappleGPUJob *job, uint32_t slot, bool forArm, uint32_t *wait);
 	void boostFence(MappleGPUFence *f, uint32_t depth);
-	void kick(void);
+	enum { KICK_OTHER, KICK_SUBMIT, KICK_IRQ, KICK_PROMISE, KICK_TIMEOUT };     /* mt6781_cpufreq_gpu_signal numbers */
+	void kick(uint32_t src = KICK_OTHER);
 	void startJob(uint32_t slot, MappleGPUJob *job);
 	void jsWrite(uint32_t slot, MappleGPUJob *job, uint32_t config);
 	uint32_t jsConfig(MappleGPUJob *job);

@@ -110,8 +110,9 @@
 
 extern "C" int mapple_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void (*mapple_fb_panic_hook)(void);   /* pexpert/arm/pe_serial.c */
-extern "C" void mt6781_cpufreq_ui_activity(void);        /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
-extern "C" void mt6781_cpufreq_gpu_activity(void);       /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
+extern "C" void mt6781_cpufreq_swap(void);               /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
+extern "C" void mt6781_cpufreq_vsync_wait(void);         /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
+extern "C" void mt6781_cpufreq_display(int on);          /* osfmk/arm64/mt6781_cpufreq.c */
 extern "C" void mapple_ufs_safe_clear(void);                /* bsd/dev/mapple_ufs.c */
 extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 
@@ -1098,7 +1099,7 @@ AppleCLCD::swap(const uint8_t *rec)
 	if (fHzMode == 1 && fPanelHz != 120) {
 		fHzWant = 120;
 	}
-	mt6781_cpufreq_ui_activity();     /* 0183: frames are being drawn: CPU clusters out of the floor */
+	mt6781_cpufreq_swap();            /* 0183: frames are being drawn: CPU clusters out of the floor */
 	earlyKick();                    /* shown right away if the GPU has already finished it */
 	/* the format of every layer CoreAnimation sets (SwapSetLayer), logged when it changes */
 	uint32_t mask = get32(rec, 0x104);
@@ -1181,7 +1182,7 @@ AppleCLCD::presentQueued(const uint8_t *recs, uint32_t n, bool early, const uint
 			fGpuTicks++;
 			fGpuWaits++;
 			mapple_fb_gpu_waits++;   /* 0137: the GPU governor boosts */
-			mt6781_cpufreq_gpu_activity();
+			mt6781_cpufreq_vsync_wait();
 			return -1;
 		}
 		pick = (int)n - 1;
@@ -3640,6 +3641,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 				}
 			}
 			IOLockUnlock(fFB->fLock);
+			mt6781_cpufreq_display(!off);
 			IOLog("FB: display %s\n", off ? "off" : "on");
 		}
 		break;
