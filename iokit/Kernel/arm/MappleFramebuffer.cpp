@@ -588,7 +588,9 @@ AppleCLCD::start(IOService *provider)
 		OSSafeReleaseNULL(fEarlyTimer);
 	}
 	fEarly = early != 0 && fEarlyTimer != NULL;
-	int one = fRszArg >= 2;         /* the resizer needs it */
+	uint32_t scanArg = 0;
+	PE_parse_boot_argn_alias("mp_fb_scanout", "vivascanout", &scanArg, sizeof(scanArg));
+	int one = fRszArg >= 2 || scanArg != 0;    /* the resizer and scanout need it: LK's layer is covered */
 	PE_parse_boot_argn_alias("mp_fb_onelayer", "sweetfb_onelayer", &one, sizeof(one));
 	fOneLayer = one != 0;
 	uint32_t hz = 10;
