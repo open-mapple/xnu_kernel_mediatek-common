@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "MappleSurface.h"
+#include "MTKCpufreq.h"
 
 #define WEAK __attribute__((weak))
 
@@ -24,14 +25,6 @@ void mt6781_cpufreq_link(const char *, char *, size_t);
 void bq27z561_usb_changed(void);
 void mt6631_wifi_reserve(void);
 void mt6781_cpufreq_start(void);
-void mt6781_cpufreq_ui_activity(void);
-void mt6781_cpufreq_gpu_activity(void);
-void mt6781_cpufreq_swap(void);
-void mt6781_cpufreq_touch(unsigned, unsigned);
-void mt6781_cpufreq_gpu_signal(unsigned);
-void mt6781_cpufreq_vsync_wait(void);
-void mt6781_cpufreq_display(int);
-void mt6781_cpufreq_external(int);
 unsigned mt6781_fmeter_mhz(int, unsigned);
 void mapple_gpu_set_thermal_cap(uint32_t);
 void mapple_gpu_load(uint32_t *, uint32_t *);

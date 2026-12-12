@@ -107,12 +107,10 @@
  * the first swap on (it still reaches the persistent log; panics draw).
  */
 #include "MappleSurface.h"
+#include "MTKCpufreq.h"
 
 extern "C" int mapple_console_muted;     /* osfmk/console/serial_console.c */
 extern "C" void (*mapple_fb_panic_hook)(void);   /* pexpert/arm/pe_serial.c */
-extern "C" void mt6781_cpufreq_swap(void);               /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
-extern "C" void mt6781_cpufreq_vsync_wait(void);         /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
-extern "C" void mt6781_cpufreq_display(int on);          /* osfmk/arm64/mt6781_cpufreq.c */
 extern "C" void mapple_ufs_safe_clear(void);                /* bsd/dev/mapple_ufs.c */
 extern "C" boolean_t pmap_valid_page(ppnum_t pn);
 

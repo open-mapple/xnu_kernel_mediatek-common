@@ -36,6 +36,7 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLocks.h>
+#include "MTKCpufreq.h"
 
 #include "mapple_gpu_uapi.h"
 
@@ -351,7 +352,8 @@ private:
 	MappleGPUJob *nextStartableSched(uint32_t slot, bool forArm);                 /* mp_gpu_sched */
 	bool startable(MappleGPUJob *job, uint32_t slot, bool forArm, uint32_t *wait);
 	void boostFence(MappleGPUFence *f, uint32_t depth);
-	enum { KICK_OTHER, KICK_SUBMIT, KICK_IRQ, KICK_PROMISE, KICK_TIMEOUT };     /* mt6781_cpufreq_gpu_signal numbers */
+	enum { KICK_OTHER = MTK_GPU_KICK_OTHER, KICK_SUBMIT = MTK_GPU_KICK_SUBMIT, KICK_IRQ = MTK_GPU_KICK_IRQ,
+	       KICK_PROMISE = MTK_GPU_KICK_PROMISE, KICK_TIMEOUT = MTK_GPU_KICK_TIMEOUT };
 	void kick(uint32_t src = KICK_OTHER);
 	void startJob(uint32_t slot, MappleGPUJob *job);
 	void jsWrite(uint32_t slot, MappleGPUJob *job, uint32_t config);

@@ -61,6 +61,7 @@
 #include <sys/sysctl.h>
 
 #include "MTKIO.h"
+#include "MTKCpufreq.h"
 
 /* bq27z561 standard commands */
 #define FG_TEMP         0x06
@@ -182,7 +183,6 @@ static uint32_t gMappleLPMGpuMHz = 550, gMappleLPMDuty = 10;
 extern "C" int usblink_host_configured(void);           /* bsd/dev/usb_link.c */
 extern "C" void mapple_gpu_set_dvfs_cap(uint32_t mhz);      /* MappleGPU.cpp: 0 = no cap */
 extern "C" void mt6781_cpufreq_set_lowpower(int on);        /* osfmk/arm64/mt6781_cpufreq.c: CPU ceilings */
-extern "C" void mt6781_cpufreq_external(int on);            /* osfmk/arm64/mt6781_cpufreq.c: on-battery records */
 extern "C" void mapple_fb_set_duty_cap(uint32_t pct);      /* MappleFramebuffer.cpp: 0 = no cap */
 
 static uint32_t

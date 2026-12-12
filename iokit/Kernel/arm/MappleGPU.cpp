@@ -51,7 +51,6 @@
 #include "MappleSurface.h"
 
 extern "C" void mt6781_cpufreq_boost_stats(int *on, uint64_t *starts, uint64_t *ms, uint64_t *signals);  /* 0183 */
-extern "C" void mt6781_cpufreq_gpu_signal(unsigned src);  /* osfmk/arm64/mt6781_cpufreq.c: CCI floor while the GPU works */
 extern "C" unsigned mt6781_fmeter_mhz(int ckgen, unsigned id);   /* osfmk/arm64/mt6781_cpufreq.c: the frequency meter */
 #define FMETER_CKGEN_MFG        3       /* hf_fmfg_ck, the mfg_sel output (Linux clkdbg-mt6781) */
 #define FMETER_ABIST_MFGPLL     26      /* AD_MFGPLL_CK, after its post divider */

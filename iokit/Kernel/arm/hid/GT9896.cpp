@@ -31,8 +31,7 @@
 
 #include "MappleHIDTouch.h"
 #include "../MTKIO.h"
-
-extern "C" void mt6781_cpufreq_touch(unsigned held, unsigned contacts);    /* osfmk/arm64/mt6781_cpufreq.c: 0183 UI boost */
+#include "../MTKCpufreq.h"
 
 #define GT_REG_TEST             0x4100
 #define GT_EVENT_TOUCH          0x80
