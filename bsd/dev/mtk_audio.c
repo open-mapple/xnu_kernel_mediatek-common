@@ -71,6 +71,7 @@ extern bool mt6781_afe_call_start(uint32_t rate, bool enable);
 extern void mt6781_afe_call_mute(bool mute);
 extern bool mt6781_afe_call_meter_start(uint32_t rate);
 extern void mt6781_afe_call_meter(uint32_t peak[3], uint32_t frames[2]);
+extern void mt6781_afe_call_links(const char *when, uint32_t ms);
 extern void mt6781_afe_call_stop(void);
 extern void mt6781_afe_down(void);
 bool mtk_audio_call_start(bool speaker, uint32_t rate_hz);
@@ -967,6 +968,7 @@ call_active(void)
  */
 static uint32_t call_arg, call_want;
 static uint64_t call_second;
+static uint32_t call_peak[3], call_frames[2];
 static bool call_owner;         /* the audio thread runs its iOS loop: it takes requests */
 
 uint32_t
@@ -1013,11 +1015,25 @@ mtk_audio_call_stop(void)
 	(void)call_post(CALL_ROUTE, 0);
 }
 
+/* mp_audio_call bit 4: the PCM links' registers, at the machine's uptime. */
+static void
+call_links(const char *when)
+{
+	uint64_t ns;
+
+	if (call_arg & 4) {
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		mt6781_afe_call_links(when, (uint32_t)(ns / NSEC_PER_MSEC));
+	}
+}
+
 /* The path down, the mic and the amplifier off; the earpiece or line-out stay for route_poll, DL1 runs again. */
 static void
 call_down(void)
 {
+	call_links("before the stop");
 	mt6781_afe_call_stop();
+	call_links("off");
 	mic_codec_down();
 	if (on_receiver && (call_arg & 8)) {
 		cwd(0x248e, 0x001f, RCV_FIRST);
@@ -1064,11 +1080,15 @@ call_up(uint32_t want)
 		ok = !failed;
 		printf("audio: call: the earpiece at gain code %u\n", RCV_ANDROID);
 	}
+	call_links("before the start");
 	ok = ok && mic_codec_up() && mt6781_afe_call_start(CALL_RATE(want), !(want & CALL_NO_PCM2));
 	if (ok) {
 		mt6781_afe_call_mute(want & CALL_MUTE);
 		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
+		call_links(want & CALL_MUTE ? "up, muted" : "up");
 		call_second = mach_absolute_time();
+		memset(call_peak, 0, sizeof(call_peak));
+		memset(call_frames, 0, sizeof(call_frames));
 		if ((call_arg & 4) && !mt6781_afe_call_meter_start(CALL_RATE(want))) {
 			printf("audio: call: no peaks: the meter did not start\n");
 		}
@@ -1082,15 +1102,17 @@ call_up(uint32_t want)
 static void
 call_meter(void)
 {
-	static uint32_t peak[3], frames[2];
-	uint64_t second, now = mach_absolute_time();
+	uint32_t *peak = call_peak, *frames = call_frames;
+	uint64_t second, ns, now = mach_absolute_time();
 
 	mt6781_afe_call_meter(peak, frames);
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	if (now - call_second >= second) {
+		absolutetime_to_nanoseconds(now - call_second, &ns);
 		call_second = now;
-		printf("audio: call: the mic's peak %u, the modem's %u on PCM 2, %u on PCM 1, of 32768 (%u and %u frames)\n", peak[0],
-		    peak[1], peak[2], frames[0], frames[1]);
+		printf("audio: call: the mic's peak %u, the modem's %u on PCM 2, %u on PCM 1, of 32768 (%u and %u frames in %u ms)\n", peak[0],
+		    peak[1], peak[2], frames[0], frames[1], (uint32_t)(ns / NSEC_PER_MSEC));
+		call_links("running");
 		peak[0] = peak[1] = peak[2] = frames[0] = frames[1] = 0;
 	}
 }
@@ -1113,6 +1135,7 @@ call_poll(void)
 		mt6781_afe_call_mute(want & CALL_MUTE);
 		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
 		printf("audio: call %s\n", want & CALL_MUTE ? "muted" : "unmuted");
+		call_links(want & CALL_MUTE ? "muted" : "unmuted");
 	} else if (!call_up(want)) {
 		call_down();
 		__atomic_store_n(&call_have, want | CALL_FAILED, __ATOMIC_RELEASE);
