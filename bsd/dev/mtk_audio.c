@@ -27,7 +27,8 @@
  * Boot-arg mp_audio_call (default 0), bits: 1 lets mtk_audio_call_start() bring up a call's voice path, the modem's
  * PCM 2 through the AFE to the earpiece or the speaker and back from the mic, no CPU in it; 2 a self-test 90 s after
  * iOS's audio starts: the path's every change twice, first with PCM 2 itself left off, then on, no modem speech; 4 the
- * peaks of the mic and of what the modem sends logged once a second while the path is up.
+ * peaks of the mic and of what the modem sends logged once a second while the path is up; 8 the earpiece at Android's
+ * handset gain while a call has it (else 10 dB under).
  * Needs mp_audio_steps 4 or 5: this thread owns the hardware, and while a call has it DL1, the mic and the amplifier's
  * idle switching wait; after the call they come back as they were.
  *
@@ -69,7 +70,7 @@ extern void mt6781_afe_ul_stop(void);
 extern bool mt6781_afe_call_start(uint32_t rate, bool enable);
 extern void mt6781_afe_call_mute(bool mute);
 extern bool mt6781_afe_call_meter_start(uint32_t rate);
-extern void mt6781_afe_call_meter(uint32_t peak[2], uint32_t frames[2]);
+extern void mt6781_afe_call_meter(uint32_t peak[3], uint32_t frames[2]);
 extern void mt6781_afe_call_stop(void);
 extern void mt6781_afe_down(void);
 bool mtk_audio_call_start(bool speaker, uint32_t rate_hz);
@@ -1018,6 +1019,9 @@ call_down(void)
 {
 	mt6781_afe_call_stop();
 	mic_codec_down();
+	if (on_receiver && (call_arg & 8)) {
+		cwd(0x248e, 0x001f, RCV_FIRST);
+	}
 	if (pa_on) {
 		pa_off();
 	}
@@ -1054,6 +1058,12 @@ call_up(uint32_t want)
 		speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
 		ok = !failed && pa_start();
 	}
+	if (ok && !speaker && (call_arg & 8)) {
+		failed = false;
+		cw(0x248e, 0x001f, RCV_ANDROID);
+		ok = !failed;
+		printf("audio: call: the earpiece at gain code %u\n", RCV_ANDROID);
+	}
 	ok = ok && mic_codec_up() && mt6781_afe_call_start(CALL_RATE(want), !(want & CALL_NO_PCM2));
 	if (ok) {
 		mt6781_afe_call_mute(want & CALL_MUTE);
@@ -1072,16 +1082,16 @@ call_up(uint32_t want)
 static void
 call_meter(void)
 {
-	static uint32_t peak[2], frames[2];
+	static uint32_t peak[3], frames[2];
 	uint64_t second, now = mach_absolute_time();
 
 	mt6781_afe_call_meter(peak, frames);
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	if (now - call_second >= second) {
 		call_second = now;
-		printf("audio: call: the mic's peak %u, the modem's %u of 32768 (%u and %u frames)\n", peak[0], peak[1], frames[0],
-		    frames[1]);
-		peak[0] = peak[1] = frames[0] = frames[1] = 0;
+		printf("audio: call: the mic's peak %u, the modem's %u on PCM 2, %u on PCM 1, of 32768 (%u and %u frames)\n", peak[0],
+		    peak[1], peak[2], frames[0], frames[1]);
+		peak[0] = peak[1] = peak[2] = frames[0] = frames[1] = 0;
 	}
 }
 
