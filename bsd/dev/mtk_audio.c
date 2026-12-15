@@ -26,7 +26,8 @@
  *
  * Boot-arg mp_audio_call (default 0), bits: 1 lets mtk_audio_call_start() bring up a call's voice path, the modem's
  * PCM 2 through the AFE to the earpiece or the speaker and back from the mic, no CPU in it; 2 a self-test 90 s after
- * iOS's audio starts: the path's every change twice, first with PCM 2 itself left off, then on, no modem speech.
+ * iOS's audio starts: the path's every change twice, first with PCM 2 itself left off, then on, no modem speech; 4 the
+ * peaks of the mic and of what the modem sends logged once a second while the path is up.
  * Needs mp_audio_steps 4 or 5: this thread owns the hardware, and while a call has it DL1, the mic and the amplifier's
  * idle switching wait; after the call they come back as they were.
  *
@@ -67,6 +68,8 @@ extern uint32_t mt6781_afe_ul_position(void);
 extern void mt6781_afe_ul_stop(void);
 extern bool mt6781_afe_call_start(uint32_t rate, bool enable);
 extern void mt6781_afe_call_mute(bool mute);
+extern bool mt6781_afe_call_meter_start(uint32_t rate);
+extern void mt6781_afe_call_meter(uint32_t peak[2], uint32_t frames[2]);
 extern void mt6781_afe_call_stop(void);
 extern void mt6781_afe_down(void);
 bool mtk_audio_call_start(bool speaker, uint32_t rate_hz);
@@ -962,6 +965,7 @@ call_active(void)
  * second stop, or a route or rate change while up all end where the last request says.
  */
 static uint32_t call_arg, call_want;
+static uint64_t call_second;
 static bool call_owner;         /* the audio thread runs its iOS loop: it takes requests */
 
 uint32_t
@@ -1054,10 +1058,31 @@ call_up(uint32_t want)
 	if (ok) {
 		mt6781_afe_call_mute(want & CALL_MUTE);
 		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
+		call_second = mach_absolute_time();
+		if ((call_arg & 4) && !mt6781_afe_call_meter_start(CALL_RATE(want))) {
+			printf("audio: call: no peaks: the meter did not start\n");
+		}
 	}
 	printf("audio: call %s on the %s at %u Hz%s%s\n", ok ? "up" : "NOT up", speaker ? "speaker" : "earpiece",
 	    CALL_RATE(want), want & CALL_MUTE ? ", muted" : "", want & CALL_NO_PCM2 ? ", PCM 2 left off" : "");
 	return ok;
+}
+
+/* mp_audio_call bit 4, each round of a call: levels only, never a sample. */
+static void
+call_meter(void)
+{
+	static uint32_t peak[2], frames[2];
+	uint64_t second, now = mach_absolute_time();
+
+	mt6781_afe_call_meter(peak, frames);
+	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
+	if (now - call_second >= second) {
+		call_second = now;
+		printf("audio: call: the mic's peak %u, the modem's %u of 32768 (%u and %u frames)\n", peak[0], peak[1], frames[0],
+		    frames[1]);
+		peak[0] = peak[1] = frames[0] = frames[1] = 0;
+	}
 }
 
 static void
@@ -1193,6 +1218,9 @@ ios_round(void)
 
 	call_poll();
 	if (call_active()) {
+		if (call_arg & 4) {
+			call_meter();
+		}
 		return;
 	}
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
