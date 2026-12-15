@@ -943,6 +943,8 @@ receiver_test(void)
 #define CALL_16K        4u
 #define CALL_MUTE       8u
 #define CALL_NO_PCM2    16u             /* the self-test's first pass: the routes without PCM 2 itself */
+#define CALL_48K        32u
+#define CALL_RATE(w)    ((w) & CALL_48K ? 48000u : (w) & CALL_16K ? 16000u : 8000u)
 #define CALL_FAILED     (1u << 31)      /* call_have: this want did not come up; the hardware is iOS's again */
 static uint32_t call_have;
 
@@ -983,14 +985,15 @@ call_post(uint32_t clear, uint32_t set)
 	return true;
 }
 
-/* The earpiece (speaker false) or the speaker, and the mic, on the modem's speech at 8000 or 16000 Hz. */
+/* The earpiece (speaker false) or the speaker, and the mic, on the modem's speech at 8000, 16000 or 48000 Hz. */
 bool
 mtk_audio_call_start(bool speaker, uint32_t rate_hz)
 {
-	if (rate_hz != 8000 && rate_hz != 16000) {
+	if (rate_hz != 8000 && rate_hz != 16000 && rate_hz != 48000) {
 		return false;
 	}
-	return call_post(CALL_ROUTE | CALL_16K, (speaker ? CALL_SPEAKER : CALL_EARPIECE) | (rate_hz == 16000 ? CALL_16K : 0));
+	return call_post(CALL_ROUTE | CALL_16K | CALL_48K, (speaker ? CALL_SPEAKER : CALL_EARPIECE) |
+	    (rate_hz == 48000 ? CALL_48K : rate_hz == 16000 ? CALL_16K : 0));
 }
 
 void
@@ -1047,13 +1050,13 @@ call_up(uint32_t want)
 		speaker_guard_attenuation((lol_now - LOL_ANDROID) * 8);
 		ok = !failed && pa_start();
 	}
-	ok = ok && mic_codec_up() && mt6781_afe_call_start(want & CALL_16K ? 16000 : 8000, !(want & CALL_NO_PCM2));
+	ok = ok && mic_codec_up() && mt6781_afe_call_start(CALL_RATE(want), !(want & CALL_NO_PCM2));
 	if (ok) {
 		mt6781_afe_call_mute(want & CALL_MUTE);
 		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
 	}
 	printf("audio: call %s on the %s at %u Hz%s%s\n", ok ? "up" : "NOT up", speaker ? "speaker" : "earpiece",
-	    want & CALL_16K ? 16000 : 8000, want & CALL_MUTE ? ", muted" : "", want & CALL_NO_PCM2 ? ", PCM 2 left off" : "");
+	    CALL_RATE(want), want & CALL_MUTE ? ", muted" : "", want & CALL_NO_PCM2 ? ", PCM 2 left off" : "");
 	return ok;
 }
 
