@@ -28,7 +28,8 @@
  * PCM 2 through the AFE to the earpiece or the speaker and back from the mic, no CPU in it; 2 a self-test 90 s after
  * iOS's audio starts: the path's every change twice, first with PCM 2 itself left off, then on, no modem speech; 4 the
  * peaks of the mic and of what the modem sends logged once a second while the path is up; 8 the earpiece at Android's
- * handset gain while a call has it (else 10 dB under).
+ * handset gain while a call has it (else 10 dB under); 16 lets a call ask for Android's settings of the AFE's output
+ * ports (mtk_audio_call_ports()).
  * Needs mp_audio_steps 4 or 5: this thread owns the hardware, and while a call has it DL1, the mic and the amplifier's
  * idle switching wait; after the call they come back as they were.
  *
@@ -67,7 +68,7 @@ extern void mt6781_afe_dl1_stop(void);
 extern bool mt6781_afe_ul_start(volatile uint32_t **ring, uint32_t *bytes);
 extern uint32_t mt6781_afe_ul_position(void);
 extern void mt6781_afe_ul_stop(void);
-extern bool mt6781_afe_call_start(uint32_t rate, bool enable);
+extern bool mt6781_afe_call_start(uint32_t rate, bool enable, bool wide, bool second_mic);
 extern void mt6781_afe_call_mute(bool mute);
 extern bool mt6781_afe_call_meter_start(uint32_t rate);
 extern void mt6781_afe_call_meter(uint32_t peak[3], uint32_t frames[2]);
@@ -75,6 +76,7 @@ extern void mt6781_afe_call_links(const char *when, uint32_t ms);
 extern void mt6781_afe_call_stop(void);
 extern void mt6781_afe_down(void);
 bool mtk_audio_call_start(bool speaker, uint32_t rate_hz);
+bool mtk_audio_call_ports(bool wide, bool second_mic);
 void mtk_audio_call_mute(bool mute);
 void mtk_audio_call_stop(void);
 uint32_t mtk_audio_call_state(void);
@@ -949,6 +951,8 @@ receiver_test(void)
 #define CALL_MUTE       8u
 #define CALL_NO_PCM2    16u             /* the self-test's first pass: the routes without PCM 2 itself */
 #define CALL_48K        32u
+#define CALL_WIDE       64u             /* the AFE's output ports at 24 bits */
+#define CALL_MIC2       128u            /* the modem's second channel from the mic's second */
 #define CALL_RATE(w)    ((w) & CALL_48K ? 48000u : (w) & CALL_16K ? 16000u : 8000u)
 #define CALL_FAILED     (1u << 31)      /* call_have: this want did not come up; the hardware is iOS's again */
 static uint32_t call_have;
@@ -1007,6 +1011,16 @@ void
 mtk_audio_call_mute(bool mute)
 {
 	(void)call_post(CALL_MUTE, mute ? CALL_MUTE : 0);
+}
+
+/* For the next start, or the path as it is restarted: Android's port widths, its second channel. Needs mp_audio_call bit 16. */
+bool
+mtk_audio_call_ports(bool wide, bool second_mic)
+{
+	if ((wide || second_mic) && !(call_arg & 16)) {
+		return false;
+	}
+	return call_post(CALL_WIDE | CALL_MIC2, (wide ? CALL_WIDE : 0) | (second_mic ? CALL_MIC2 : 0));
 }
 
 void
@@ -1081,7 +1095,7 @@ call_up(uint32_t want)
 		printf("audio: call: the earpiece at gain code %u\n", RCV_ANDROID);
 	}
 	call_links("before the start");
-	ok = ok && mic_codec_up() && mt6781_afe_call_start(CALL_RATE(want), !(want & CALL_NO_PCM2));
+	ok = ok && mic_codec_up() && mt6781_afe_call_start(CALL_RATE(want), !(want & CALL_NO_PCM2), want & CALL_WIDE, want & CALL_MIC2);
 	if (ok) {
 		mt6781_afe_call_mute(want & CALL_MUTE);
 		__atomic_store_n(&call_have, want, __ATOMIC_RELEASE);
