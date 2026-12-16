@@ -80,6 +80,7 @@ bool mtk_audio_call_ports(bool wide, bool second_mic);
 void mtk_audio_call_mute(bool mute);
 void mtk_audio_call_stop(void);
 uint32_t mtk_audio_call_state(void);
+bool mtk_audio_call_peaks(uint32_t *mic, uint32_t *modem);
 
 #define PA_PIN          164
 #define PA_BUS          3
@@ -973,12 +974,22 @@ call_active(void)
 static uint32_t call_arg, call_want;
 static uint64_t call_second;
 static uint32_t call_peak[3], call_frames[2];
+static uint32_t call_top[2];           /* the mic's and the modem's (PCM 2) since the path came up */
 static bool call_owner;         /* the audio thread runs its iOS loop: it takes requests */
 
 uint32_t
 mtk_audio_call_state(void)
 {
 	return __atomic_load_n(&call_have, __ATOMIC_ACQUIRE);
+}
+
+/* false: no meter (bit 4) */
+bool
+mtk_audio_call_peaks(uint32_t *mic, uint32_t *modem)
+{
+	*mic = __atomic_load_n(&call_top[0], __ATOMIC_RELAXED);
+	*modem = __atomic_load_n(&call_top[1], __ATOMIC_RELAXED);
+	return call_arg & 4;
 }
 
 static bool
@@ -1103,6 +1114,7 @@ call_up(uint32_t want)
 		call_second = mach_absolute_time();
 		memset(call_peak, 0, sizeof(call_peak));
 		memset(call_frames, 0, sizeof(call_frames));
+		memset(call_top, 0, sizeof(call_top));
 		if ((call_arg & 4) && !mt6781_afe_call_meter_start(CALL_RATE(want))) {
 			printf("audio: call: no peaks: the meter did not start\n");
 		}
@@ -1120,6 +1132,8 @@ call_meter(void)
 	uint64_t second, ns, now = mach_absolute_time();
 
 	mt6781_afe_call_meter(peak, frames);
+	call_top[0] = MAX(call_top[0], peak[0]);
+	call_top[1] = MAX(call_top[1], peak[1]);
 	nanoseconds_to_absolutetime(NSEC_PER_SEC, &second);
 	if (now - call_second >= second) {
 		absolutetime_to_nanoseconds(now - call_second, &ns);
