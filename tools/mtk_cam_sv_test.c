@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../bsd/dev/mtk_cam_sv.h"
+#include "../bsd/dev/mtk_cam_tables.h"
 
 static struct {
 	uint32_t reg[0x400], seninf[0x400];
@@ -357,6 +358,17 @@ main(int argc, char **argv)
 	}
 	assert(sizeof(struct cam_frame_head) == 120 && offsetof(struct cam_frame_head, sequence) == 40 &&
 	    offsetof(struct cam_frame_head, focus) == 96 && sizeof(struct cam_cmd) == 24);
+
+	{
+		/* the built-in table: the FNV on the boot line (mp_cam_sv), 1920 x 1080, fits the ring at mp_cam_dma's size */
+		struct cam_rx_tbl b;
+		struct cam_sv_geom bg;
+
+		n = strlen(cam_sv_builtin);
+		assert(cam_rx_fnv(cam_sv_builtin, n) == 0x8c750f68u && cam_sv_parse(cam_sv_builtin, n, &b) == NULL);
+		assert(cam_sv_geom(&b, &bg) && bg.line == 2400 && bg.lines == 1080);
+		assert(cam_sv_shrink(&bg, 1200, 1080) && cam_ring_fits(&bg));
+	}
 
 	printf("mtk_cam_sv: ok\n");
 	if (argc > 1) {

@@ -27,8 +27,9 @@
  *    and sizes read back as set. One frame, then all of it off; the frame's shape is logged (never its content) and
  *    the frame written to CAM_FRAME_FILE.
  * 5  /dev/mapple-camera (mobile's: cameracaptured opens it), in hs_video only: its first open runs step 4 with the
- *    tables in mp_cam_rx and mp_cam_sv (their FNVs), the DMA sized by mp_cam_dma=LINExLINES if given (its lines
- *    then 8-bit samples, handed out repacked as RAW10), and camsv3 then keeps writing frames into a ring of
+ *    tables in mp_cam_rx and mp_cam_sv (their FNVs), or the built-in one (mtk_cam_tables.h) for a file that is missing
+ *    or doesn't check out, the DMA sized by mp_cam_dma=LINExLINES if given (its lines then 8-bit samples, handed out
+ *    repacked as RAW10), and camsv3 then keeps writing frames into a ring of
  *    CAM_RING_SLOTS in the same buffer, each slot enqueued after a SOF as Android does; a read gives the newest
  *    frame not read yet (struct cam_frame_head, then its bytes), a write an exposure command within realme's limits
  *    (mtk_cam_jn1.h), applied after the next SOF and read back. The last close, no read for RING_IDLE_MS or no frame
@@ -64,6 +65,7 @@
 #include "mtk_cam_jn1.h"
 #include "mtk_cam_rx.h"
 #include "mtk_cam_sv.h"
+#include "mtk_cam_tables.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
 extern int mapple_i2c_xfer_bus(uint32_t bus, uint8_t addr, const uint8_t *wbuf, uint32_t wlen, uint8_t *rbuf, uint32_t rlen);
@@ -79,6 +81,9 @@ extern bool mt6781_cam_rx_rw(bool write, uint32_t pa, uint32_t *v);
 extern size_t mt6781_cam_sv_power(bool on, char *out, size_t len, bool *ok);
 extern bool mt6781_cam_sv_rw(bool write, uint32_t off, uint32_t *v);
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern unsigned long gPhysBase, gPhysSize;
+extern bool mapple_pa_in_hole(uint64_t pa);                                             /* osfmk/arm64/arm_vm_init.c */
 void mtk_cam_start(void);                                                               /* MTKPwrap::start */
 void mtk_cam_link(const char *args, char *out, size_t outLen);                          /* bsd/dev/usb_link.c */
 
@@ -133,6 +138,8 @@ static bool ring_mode;          /* rx_stream streams into the ring instead of ta
 static uint32_t ring_dma_line, ring_dma_lines;  /* mp_cam_dma: the DMA's size, its lines 8-bit samples */
 static bool ring_ran;
 static struct cam_rx_tbl ring_tb, ring_sv;
+static uint32_t trim[CAM_TRIMS];         /* this phone's lane trims: never printed */
+static bool trim_ok;
 
 /* RST of the four sensors, the LDO chip's enable, their MCLK pins (CMMCLKn: mode 1, GPIO60 mode 3), I2C2 and I2C4 */
 static const struct {
@@ -640,6 +647,7 @@ rx_stream(const struct cam_rx_tbl *tb, const struct cam_rx_tbl *sv, const struct
 
 	o += mt6781_cam_rx_power(true, out + (o < len ? o : len), o < len ? len - o : 0, &pwr);
 	if (pwr) {
+		cam_trim_write(trim_ok ? trim : NULL, &io, out, len, &o);
 		done = cam_rx_write(tb, &io, pre, out, len, &o);
 	}
 	if (pwr && done == tb->nw && jio->late(jio->ctx)) {
@@ -905,6 +913,8 @@ fnv_arg(const char **arg, uint32_t *v)
 	return n == 8;
 }
 
+static const char no_file[] = "no file";
+
 /* A table file read, its FNV-1a checked against want and its form by parse; NULL when it checks out. */
 static const char *
 load_table(const char *path, uint32_t want, struct cam_rx_tbl *tb,
@@ -922,7 +932,7 @@ load_table(const char *path, uint32_t want, struct cam_rx_tbl *tb,
 	}
 	n = max - (size_t)resid;
 	if (err != 0) {
-		return "not readable";
+		return err == ENOENT ? no_file : "not readable";
 	}
 	if (n == max) {
 		return "longer than a table can be";
@@ -931,6 +941,22 @@ load_table(const char *path, uint32_t want, struct cam_rx_tbl *tb,
 		return "its FNV isn't the one given";
 	}
 	return parse(text, n, tb);
+}
+
+/* load_table, or the built-in table when the file is missing or doesn't check out. */
+static const char *
+load_or_builtin(const char *path, uint32_t want, struct cam_rx_tbl *tb,
+    const char *(*parse)(const char *t, size_t len, struct cam_rx_tbl *tb), const char *builtin, char *text, size_t max)
+{
+	const char *why = load_table(path, want, tb, parse, text, max);
+
+	if (why == NULL) {
+		return NULL;
+	}
+	if (why != no_file) {
+		printf("cam: step 5: %s: %s: the built-in table instead\n", path, why);
+	}
+	return parse(builtin, strlen(builtin), tb);
 }
 
 /* The frame, written for `pull`: lines x stride bytes, each line's first line bytes the image. */
@@ -1053,7 +1079,7 @@ ring_thread(__unused void *arg, __unused wait_result_t w)
 	thread_terminate(current_thread());
 }
 
-/* The tables named by mp_cam_rx and mp_cam_sv, read and checked as the link's "cam frame" does; NULL if they are. */
+/* The tables named by mp_cam_rx and mp_cam_sv, or the built-in ones; NULL when both are good. */
 static const char *
 ring_tables(void)
 {
@@ -1065,7 +1091,8 @@ ring_tables(void)
 	if (!PE_parse_boot_argn("mp_cam_rx", arg, sizeof(arg)) || !fnv_arg(&a, &want)) {
 		return "no mp_cam_rx";
 	}
-	if ((why = load_table(CAM_RX_TABLE, want, &ring_tb, cam_rx_parse, text, sizeof(text))) != NULL) {
+	if ((why = load_or_builtin(CAM_RX_TABLE, want, &ring_tb, cam_rx_parse, cam_rx_builtin, text,
+	    sizeof(text))) != NULL) {
 		return why;
 	}
 	for (i = 0; i < ring_tb.n; i++) {
@@ -1077,7 +1104,8 @@ ring_tables(void)
 	if (!PE_parse_boot_argn("mp_cam_sv", arg, sizeof(arg)) || !fnv_arg(&a, &want)) {
 		return "no mp_cam_sv";
 	}
-	if ((why = load_table(CAM_SV_TABLE, want, &ring_sv, cam_sv_parse, text, sizeof(text))) != NULL) {
+	if ((why = load_or_builtin(CAM_SV_TABLE, want, &ring_sv, cam_sv_parse, cam_sv_builtin, text,
+	    sizeof(text))) != NULL) {
 		return why;
 	}
 	if (!cam_sv_geom(&ring_sv, &ring.g)) {
@@ -1364,6 +1392,21 @@ node_thread(__unused void *arg, __unused wait_result_t w)
 	thread_terminate(current_thread());
 }
 
+/* This phone's lane trims from the loader's block, if it is there and not in memory XNU uses. */
+static void
+trim_load(void)
+{
+	uint64_t pa = 0;
+
+	if (PE_parse_boot_argn("mp_dvfs_tbl", &pa, sizeof(pa)) && pa > CAM_TRIM_BEFORE && (pa & 15) == 0) {
+		pa -= CAM_TRIM_BEFORE;
+		if (pa < gPhysBase || pa >= gPhysBase + gPhysSize || mapple_pa_in_hole(pa)) {
+			trim_ok = cam_trim_decode((const volatile uint32_t *)ml_io_map(pa, CAM_TRIM_BEFORE), trim);
+		}
+	}
+	printf("cam: this phone's lane trims: %s\n", trim_ok ? "from its fuses" : "not passed, or not usable");
+}
+
 void
 mtk_cam_start(void)
 {
@@ -1384,6 +1427,9 @@ mtk_cam_start(void)
 	}
 	printf("cam: mp_cam_steps=%u%s, JN1 mode %s\n", steps, record == 0 ? " (safe boot)" : "",
 	    cam_jn1_modes[jn1_mode].name);
+	if (steps >= 4) {
+		trim_load();
+	}
 	if (steps >= 5) {
 		/* below 4 GB: camsv3's DMA gets physical addresses with ADDR_BIT32 cleared */
 		if (kmem_alloc_contig(kernel_map, &cam_buf, CAM_BUF_SIZE, PAGE_MASK, (ppnum_t)(atop_64(1ULL << 32) - 1), 0,

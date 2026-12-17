@@ -1,7 +1,7 @@
 /*
  * Step 4's capture (bsd/dev/mtk_cam.c, tools/mtk_cam_sv_test.c): camsv3 (MT6781's 0x1a092000) takes the JN1's image
- * from cam mux 5 and writes one RAW10 frame into a buffer of ours. camsv3's own settings come from a table pushed to
- * the phone (the values Android's camera HAL leaves there, and its TG values for this image); the DMA's address,
+ * from cam mux 5 and writes one RAW10 frame into a buffer of ours. camsv3's own settings come from a table, built in
+ * (mtk_cam_tables.h) or pushed to the phone (the values Android's camera HAL leaves there, adjusted); the DMA's address,
  * size and line length, FBC (one buffer unless the table says) and cam mux 5 are set here and read back before the
  * sensor streams. The frame's size is the table's TG grab window (the sensor mode's), RAW10. The buffer holds the
  * worst case: 4080 pixels at 2 bytes for 3072 lines, then a 4 KiB slot for camsv3's second DMA address, then a

@@ -1,13 +1,14 @@
 /*
- * bsd/dev/mtk_cam_rx.h on a made-up table (the real one is not in these sources): the form it accepts, the writes in
- * the table's order with a read before and after each, the stop at a refused access, the off path's put-back.
- * Given the real table file, it also checks that one: form, FNV, the put-back lines, every address the receiver's.
+ * bsd/dev/mtk_cam_rx.h on a made-up table: the form it accepts, the writes in the table's order with a read before and
+ * after each, the stop at a refused access, the off path's put-back; the lane trims from made-up fuse words. Then the
+ * built-in table (mtk_cam_tables.h), and a table file if given: form, FNV, every address the receiver's.
  *   cc -Wall tools/mtk_cam_rx_test.c -o cam_rx_test && ./cam_rx_test [TABLE]
  */
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
 #include "../bsd/dev/mtk_cam_rx.h"
+#include "../bsd/dev/mtk_cam_tables.h"
 
 static char text[CAM_RX_MAX * 20 + 64];
 
@@ -59,22 +60,12 @@ rw(void *c, bool write, uint32_t pa, uint32_t *v)
 }
 
 static int
-check_file(const char *path)
+check_table(const char *name, const char *t, size_t n)
 {
-	FILE *fp = fopen(path, "rb");
 	struct cam_rx_tbl tb;
-	const char *why;
-	size_t n;
+	const char *why = cam_rx_parse(t, n, &tb);
 
-	if (fp == NULL) {
-		perror(path);
-		return 1;
-	}
-	n = fread(text, 1, sizeof(text), fp);
-	fclose(fp);
-	assert(n < sizeof(text));
-	why = cam_rx_parse(text, n, &tb);
-	printf("%s: %zu bytes, FNV %08x, %s", path, n, cam_rx_fnv(text, n), why ? why : "a table");
+	printf("%s: %zu bytes, FNV %08x, %s", name, n, cam_rx_fnv(t, n), why ? why : "a table");
 	if (why != NULL) {
 		printf("\n");
 		return 1;
@@ -90,6 +81,90 @@ check_file(const char *path)
 	}
 	printf(": %u writes, %u reads, every address the receiver's\n", tb.nw, tb.n - tb.nw);
 	return 0;
+}
+
+static int
+check_file(const char *path)
+{
+	FILE *fp = fopen(path, "rb");
+	size_t n;
+
+	if (fp == NULL) {
+		perror(path);
+		return 1;
+	}
+	n = fread(text, 1, sizeof(text), fp);
+	fclose(fp);
+	assert(n < sizeof(text));
+	return check_table(path, text, n);
+}
+
+/* The loader's block (mtkcamtrim.h) with a word. */
+static const uint32_t *
+block(uint32_t w)
+{
+	static uint32_t b[4];
+
+	memcpy(b, "CAMTRIM1", 8);
+	b[2] = w;
+	b[3] = ~w;
+	return b;
+}
+
+static void
+trims(void)
+{
+	static const uint8_t shift[6] = { 27, 22, 17, 12, 7, 2 };
+	const struct cam_rx_io io = { NULL, rw };
+	const uint32_t w = 1u << 27 | 2u << 22 | 3u << 17 | 4u << 12 | 5u << 7 | 6u << 2;
+	uint32_t val[CAM_TRIMS], bad[4];
+	struct cam_rx_tbl tb;
+	char out[512], hex[9];
+	size_t o = 0, n;
+
+	assert(cam_trim_decode(block(w), val));
+	assert(val[0] == 0x02020101 && val[1] == 0x0303 && val[2] == 0x05050404 && val[3] == 0x0606);
+	assert(cam_trim_decode(block(0xffffffff), val) && val[0] == 0x1f1f1f1f && val[3] == 0x1f1f);
+	assert(cam_trim_decode(block(w | 3), val) && val[0] == 0x02020101);      /* the two bits under the codes */
+	assert(!cam_trim_decode(block(0), val));
+	for (int i = 0; i < 6; i++) {
+		assert(!cam_trim_decode(block(w & ~(0x1fu << shift[i])), val));  /* one lane without a code */
+	}
+	memset(bad, 0, sizeof(bad));
+	assert(!cam_trim_decode(bad, val));                                      /* an older loader: no mark */
+	for (int i = 0; i < 4; i++) {
+		memcpy(bad, block(w), sizeof(bad));
+		bad[i] ^= 1u << 9;
+		assert(!cam_trim_decode(bad, val));                              /* any word of it spoiled */
+	}
+
+	/* written as decoded, in order, and no value in the log, even when they don't read back or are refused */
+	assert(cam_trim_decode(block(w), val));
+	for (int k = 0; k < 3; k++) {
+		memset(&f, 0, sizeof(f));
+		f.skew = k == 1 ? cam_trim_addr[2] : 0;
+		f.refuse_at = k == 2 ? 2 : 0;
+		o = 0;
+		cam_trim_write(val, &io, out, sizeof(out), &o);
+		assert(f.nev == CAM_TRIMS && strstr(out, k == 0 ? ": 4 of 4" : ": 3 of 4"));
+		for (int i = 0; i < CAM_TRIMS; i++) {
+			assert((k == 2 && i == 1) || (f.ev[i].write && f.ev[i].pa == cam_trim_addr[i] && f.ev[i].v == val[i]));
+			snprintf(hex, sizeof(hex), "%08x", val[i]);
+			assert(strstr(out, hex) == NULL && strstr(out, hex + 4) == NULL);
+		}
+	}
+	memset(&f, 0, sizeof(f));
+	o = 0;
+	cam_trim_write(NULL, &io, out, sizeof(out), &o);
+	assert(f.nev == 0 && strstr(out, "left as they are"));
+
+	/* a table that carries one is refused */
+	for (int i = 0; i < CAM_TRIMS; i++) {
+		n = made_up();
+		snprintf(hex, sizeof(hex), "%08x", cam_trim_addr[i]);
+		memcpy(text + 2, hex, 8);
+		assert(strcmp(cam_rx_parse(text, n, &tb), "a lane trim, which is each phone's own") == 0);
+	}
 }
 
 int
@@ -113,13 +188,13 @@ main(int argc, char **argv)
 	text[20 * 71] = 'R';
 	assert(cam_rx_parse(text, n, &tb) != NULL);                              /* W after R */
 	n = made_up();
-	text[20 * 69 + 8] = '0';                                                 /* line 70 isn't the cam mux enables */
+	text[20 * 63 + 8] = '0';                                                 /* line 64 isn't the cam mux enables */
 	assert(strcmp(cam_rx_parse(text, n, &tb), "the enables are not on the lines the off path puts back") == 0);
 	n = made_up();
-	assert(cam_rx_parse(text, 20 * 69, &tb) != NULL);                         /* too short for the put-back lines */
+	assert(cam_rx_parse(text, 20 * 63, &tb) != NULL);                         /* too short for the put-back lines */
 	assert(cam_rx_fnv("", 0) == 0x811c9dc5u && cam_rx_fnv("a", 1) == 0xe40c292cu);
 
-	/* the writes: each line read, then written (rw reads it back), in the table's order; put back: 70..66, 25, 23, 22 */
+	/* the writes: each line read, then written (rw reads it back), in the table's order; put back: 64..60, 19, 17, 16 */
 	n = made_up();
 	assert(cam_rx_parse(text, n, &tb) == NULL);
 	memset(&f, 0, sizeof(f));
@@ -149,7 +224,7 @@ main(int argc, char **argv)
 	assert(cam_rx_write(&tb, &io, pre, out, sizeof(out), &o) == 72 && strstr(out, "NOT AS WRITTEN") &&
 	    strstr(out, "1 read back otherwise"));
 
-	/* refused at the read of line 30 (event 59) or the write of line 68 (event 136): nothing after it; only the
+	/* refused at the read of line 30 (event 59) or the write of line 62 (event 124): nothing after it; only the
 	 * lines written are put back */
 	memset(&f, 0, sizeof(f));
 	f.refuse_at = 2 * 29 + 1;
@@ -161,14 +236,21 @@ main(int argc, char **argv)
 	cam_rx_put_back(&tb, &io, pre, done, out, sizeof(out), &o);
 	assert(strstr(out, "3 enables put back") && f.nev == 3 && f.ev[0].pa == 0x11c12000 && f.ev[2].pa == 0x11c10000);
 	memset(&f, 0, sizeof(f));
-	f.refuse_at = 2 * 67 + 2;
+	f.refuse_at = 2 * 61 + 2;
 	o = 0;
 	done = cam_rx_write(&tb, &io, pre, out, sizeof(out), &o);
-	assert(done == 67 && f.nev == 2 * 67 + 2);
+	assert(done == 61 && f.nev == 2 * 61 + 2);
 	f.nev = 0;
 	f.refuse_at = 0;
 	cam_rx_put_back(&tb, &io, pre, done, out, sizeof(out), &o);
 	assert(strstr(out, "5 enables put back") && f.ev[0].pa == 0x1a004210);
+
+	trims();
+
+	/* the built-in table: the FNV on the boot line (mp_cam_rx), 65 writes, 15 reads */
+	n = strlen(cam_rx_builtin);
+	assert(cam_rx_fnv(cam_rx_builtin, n) == 0xd75156acu && check_table("built in", cam_rx_builtin, n) == 0);
+	assert(cam_rx_parse(cam_rx_builtin, n, &tb) == NULL && tb.nw == 65 && tb.n == 80);
 
 	printf("mtk_cam_rx: ok\n");
 	return argc > 1 ? check_file(argv[1]) : 0;

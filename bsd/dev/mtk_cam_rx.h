@@ -1,9 +1,9 @@
 /*
  * Step 3's receiver table, for bsd/dev/mtk_cam.c and tools/mtk_cam_rx_test.c. The values are the CSI-2 receiver's
- * (MIPI RX port 0 and SENINF1) as Android's camera HAL leaves them while the JN1 streams, read off the phone: they
- * are not in these sources. The table is a file pushed to the phone, lines "W aaaaaaaa vvvvvvvv" (written in the
- * file's order) then "R aaaaaaaa vvvvvvvv" (only read, compared with Android's value), checked against an FNV-1a
- * given with the command before anything is powered.
+ * (MIPI RX port 0 and SENINF1) as Android's camera HAL leaves them while the JN1 streams, read off the phone. A table
+ * is lines "W aaaaaaaa vvvvvvvv" (written in the table's order) then "R aaaaaaaa vvvvvvvv" (only read, compared with
+ * Android's value): the built-in one (mtk_cam_tables.h) or a file pushed to the phone, which is checked against an
+ * FNV-1a given with the command before anything is powered. The lane trims are never in a table (cam_trim_addr).
  */
 #ifndef MTK_CAM_RX_H
 #define MTK_CAM_RX_H
@@ -27,9 +27,43 @@ static const struct {
 	uint16_t line;
 	uint32_t addr;
 } cam_rx_restore[] = {
-	{ 70, 0x1a004410 }, { 69, 0x1a004d00 }, { 68, 0x1a004a00 }, { 67, 0x1a004210 }, { 66, 0x1a004200 },
-	{ 25, 0x11c12000 }, { 23, 0x11c11000 }, { 22, 0x11c10000 },
+	{ 64, 0x1a004410 }, { 63, 0x1a004d00 }, { 62, 0x1a004a00 }, { 61, 0x1a004210 }, { 60, 0x1a004200 },
+	{ 19, 0x11c12000 }, { 17, 0x11c11000 }, { 16, 0x11c10000 },
 };
+
+/*
+ * Port 0's lane trims (HSRT codes, two words for each half of the port): each phone's own, from one fuse word, 5 bits a
+ * lane, the same code for the lane's P and N side, as MediaTek's MT8168 and MT6789 seninf drivers do it. The loader
+ * leaves that word CAM_TRIM_BEFORE bytes before its DVFS table: "CAMTRIM1", the word, its complement. Without a good
+ * one the registers keep their reset values. No value of these is ever printed.
+ */
+#define CAM_TRIM_BEFORE         16
+#define CAM_TRIMS               4
+
+static const uint32_t cam_trim_addr[CAM_TRIMS] = { 0x11c10008, 0x11c1000c, 0x11c11008, 0x11c1100c };
+
+/* The four registers' values from the loader's block; false if it isn't one or a lane's code is 0. */
+static inline bool
+cam_trim_decode(const volatile uint32_t *b, uint32_t *val)
+{
+	static const uint8_t shift[6] = { 27, 22, 17, 12, 7, 2 };
+	uint32_t w = b[2], c[6];
+
+	if (b[0] != 0x544d4143u || b[1] != 0x314d4952u || b[3] != ~w) {
+		return false;
+	}
+	for (int i = 0; i < 6; i++) {
+		c[i] = (w >> shift[i] & 0x1f) * 0x0101;
+		if (c[i] == 0) {
+			return false;
+		}
+	}
+	val[0] = c[0] | c[1] << 16;
+	val[1] = c[2];
+	val[2] = c[3] | c[4] << 16;
+	val[3] = c[5];
+	return true;
+}
 
 #define CAM_RX_N(a)             (sizeof(a) / sizeof((a)[0]))
 
@@ -80,6 +114,11 @@ cam_tbl_parse(const char *t, size_t len, struct cam_rx_tbl *tb)
 		if (!cam_rx_hex8(l + 2, &tb->addr[tb->n]) || !cam_rx_hex8(l + 11, &tb->val[tb->n])) {
 			return "not lower-case hex";
 		}
+		for (int k = 0; k < CAM_TRIMS; k++) {
+			if (tb->addr[tb->n] == cam_trim_addr[k]) {
+				return "a lane trim, which is each phone's own";
+			}
+		}
 		tb->nw += l[0] == 'W';
 		tb->n++;
 	}
@@ -107,6 +146,24 @@ struct cam_rx_io {
 };
 
 #define CAM_RX_SAY(...) do { if (*op < len) *op += (size_t)snprintf(out + *op, len - *op, __VA_ARGS__); } while (0)
+
+/* The lane trims, before the table; NULL: none. */
+static inline void
+cam_trim_write(const uint32_t *val, const struct cam_rx_io *io, char *out, size_t len, size_t *op)
+{
+	uint32_t n = 0;
+
+	if (val == NULL) {
+		CAM_RX_SAY("cam: step 3: no lane trims from this phone's fuses: left as they are at reset\n");
+		return;
+	}
+	for (int i = 0; i < CAM_TRIMS; i++) {
+		uint32_t v = val[i];
+
+		n += io->rw(io->ctx, true, cam_trim_addr[i], &v) && v == val[i];
+	}
+	CAM_RX_SAY("cam: step 3: lane trims from this phone's fuses: %u of %u read back as written\n", n, CAM_TRIMS);
+}
 
 /*
  * The W lines in order, each read before (into pre[]) and after; a read-back that differs is logged, not retried.
