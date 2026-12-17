@@ -35,3 +35,8 @@ SOFTWARE.
 - ios-guacamole (github.com/coreycusick/ios-guacamole, commit 396a851): the Wi-Fi
   association record and the quiet link in bsd/dev/mt6631_wlan.c follow its xnu/ios27/xnu12377-wifi-assoc540.diff and
   xnu12377-wifi-quiet-link.diff. MIT, Copyright (c) 2026 Corey Cusick.
+
+- The camera's built-in register tables (bsd/dev/mtk_cam_tables.h): register values read from a running realme 8i under
+  Android and adjusted by us. The registers' names, and the place and layout of the lane trims in the fuses
+  (bsd/dev/mtk_cam_rx.h), follow MediaTek's public drivers: cameraisp for MT6853 and MT6765, seninf for MT6893, MT8168,
+  MT6789 and MT8183. No code of theirs is copied.
