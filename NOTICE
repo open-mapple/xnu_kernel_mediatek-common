@@ -1,42 +1,34 @@
 Open Mapple: the XNU kernel, common to MediaTek phones.
 
-- HakiOS (github.com/oosexgang/hakios-xnu-kernel): the Bluetooth and fuel gauge code, which
-  our files took and renamed. MIT, Copyright (c) 2025-2026 the HakiOS authors. Each file, with the upstream
-  path and the upstream commit it came from:
+- Built into Apple's XNU, so under the Apple Public Source License 2.0 (LICENSE.APSL), as HakiOS's kernel code is.
+- ios-viva (github.com/Nik300/ios-viva, commits f510cd00895b, 2760e960ebec, 336c31811349 and 567962f56879, Nicola Leone
+  Ciardi), with Open Mapple's changes. MIT, Copyright (c) 2026 dipa-studio (LICENSE):
+  bsd/dev/usb_link.c, bsd/dev/mt6631_*
+  iokit/Kernel/arm/BQ27Z561Battery.cpp, MT6358PMIC.*, MT6631WiFi.cpp, MT6631WLAN.cpp, MTKEINT.cpp, MTKIO.*, MTKPwrap.cpp,
+  MappleFramebuffer.cpp, MappleGPU.*, MappleGPUUserClient.cpp, MapplePowerSource.cpp, mapple_gpu_uapi.h
+  iokit/Kernel/arm/hid/GT9896.cpp, MT6358Keys.cpp, MTKKeypad.cpp
+- ios-sweet (github.com/dipa-studio/ios-sweet, commit 45263bee51df, damjankakak3 and dipa-studio), with Open Mapple's
+  changes. MIT, Copyright (c) 2026 dipa-studio (LICENSE): iokit/Kernel/arm/MappleFramebuffer.cpp, MapplePowerSource.cpp,
+  pexpert/pexpert/arm64/MT6781.h
+- Bergamota (commit e9485df, Moizes Sousa): iOS 18's swap record in iokit/Kernel/arm/MappleFramebuffer.cpp, from its
+  xnu/patches/0160-ios18-iomfb-swap-record.patch.
+- HakiOS (github.com/oosexgang/hakios-xnu-kernel): the Bluetooth and fuel gauge code, which our files took and
+  renamed. APSL 2.0 (LICENSE.APSL), Copyright (c) 2025-2026 the HakiOS authors. Each file, with the upstream path and
+  the upstream commit it came from:
   bsd/dev/mtk_bt.c: xnu/files/bsd/dev/redwood_mtkbt_skel.c (branch mtk), commit c36d6641
   bsd/dev/mtk_btsk.c: xnu/files/bsd/dev/redwood_btsk.c (branch mtk), commit c36d6641
   iokit/Kernel/arm/MappleBluetooth.cpp: xnu/files/iokit/Kernel/RedwoodBluetooth.cpp (branch mtk), commit c36d6641
   bsd/dev/mt6358_gauge.c: xnu/files/bsd/dev/redwood_mtkbatt.c (branch mtk), commit 8427bcc8
-
-The MIT licence of HakiOS:
-
-MIT License
-
-Copyright (c) 2025-2026 the HakiOS authors
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-- ios-guacamole (github.com/coreycusick/ios-guacamole, commit 396a851): the Wi-Fi
-  association record and the quiet link in bsd/dev/mt6631_wlan.c follow its xnu/ios27/xnu12377-wifi-assoc540.diff and
-  xnu12377-wifi-quiet-link.diff. MIT, Copyright (c) 2026 Corey Cusick.
-
+- ios-guacamole (github.com/coreycusick/ios-guacamole, commit 396a851): the Wi-Fi association record and the quiet
+  link in bsd/dev/mt6631_wlan.c follow its xnu/ios27/xnu12377-wifi-assoc540.diff and xnu12377-wifi-quiet-link.diff.
+  MIT, Copyright (c) 2026 Corey Cusick (the licence's text is in LICENSE).
 - The camera's built-in register tables (bsd/dev/mtk_cam_tables.h): register values read from a running realme 8i under
   Android and adjusted by us. The registers' names, and the place and layout of the lane trims in the fuses
   (bsd/dev/mtk_cam_rx.h), follow MediaTek's public drivers: cameraisp for MT6853 and MT6765, seninf for MT6893, MT8168,
   MT6789 and MT8183. No code of theirs is copied.
+
+The modem's drivers (bsd/dev/mtk_ccci.c, bsd/dev/mtk_dpmaif.c, iokit/Kernel/arm/MTKModemDMA.cpp) are not public yet. Their
+lines in the conf files are commented out, and iokit/Kernel/arm/MTKAbsent.cpp stands in for them.
+
+Register addresses, values and the order of hardware steps come from the phone's own device tree and from
+MediaTek's Linux sources as published by realme and Xiaomi (GPL-2.0), read, not copied.

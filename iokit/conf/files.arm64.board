@@ -16,4 +16,4 @@ iokit/Kernel/arm/MappleBluetooth.cpp                               optional ioki
 iokit/Kernel/arm/hid/MTKKeypad.cpp                              optional iokitcpp
 iokit/Kernel/arm/hid/MT6358Keys.cpp                            optional iokitcpp
 iokit/Kernel/arm/hid/GT9896.cpp                              optional iokitcpp
-iokit/Kernel/arm/MTKModemDMA.cpp                                   optional iokitcpp
+#iokit/Kernel/arm/MTKModemDMA.cpp                                   optional iokitcpp
